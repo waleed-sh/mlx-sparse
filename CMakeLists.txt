@@ -20,7 +20,7 @@ if(NOT CMAKE_LIBRARY_OUTPUT_DIRECTORY)
   set(CMAKE_LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
 endif()
 
-if(DEFINED ENV{VIRTUAL_ENV})
+if(NOT DEFINED Python_EXECUTABLE AND DEFINED ENV{VIRTUAL_ENV})
   set(Python_EXECUTABLE
       "$ENV{VIRTUAL_ENV}/bin/python"
       CACHE FILEPATH "Python executable from active virtualenv" FORCE)
@@ -36,18 +36,22 @@ endif()
 find_package(nanobind CONFIG REQUIRED PATHS "${nanobind_DIR}" NO_DEFAULT_PATH)
 
 if(NOT DEFINED MLX_DIR)
+  # The MLX command-line helper initializes the GPU even for --cmake-dir.
   execute_process(
-    COMMAND "${Python_EXECUTABLE}" -m mlx --cmake-dir
+    COMMAND "${Python_EXECUTABLE}" -c "import mlx; print(mlx.__path__[0])"
     OUTPUT_STRIP_TRAILING_WHITESPACE
     OUTPUT_VARIABLE MLX_DIR)
 endif()
 find_package(MLX CONFIG REQUIRED PATHS "${MLX_DIR}" NO_DEFAULT_PATH)
+if(MLX_VERSION VERSION_LESS "0.32.5")
+  message(FATAL_ERROR "mlx-sparse requires MLX 0.32.5 or newer (found ${MLX_VERSION})")
+endif()
 
 add_library(mlx_sparse_native)
 
 target_sources(
   mlx_sparse_native
-  PUBLIC
+  PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}/src/common/common.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/common/cpu_parallel.cpp
     ${CMAKE_CURRENT_LIST_DIR}/src/linalg/accelerate/adapter/csc_adapter.cpp
@@ -291,7 +295,7 @@ target_compile_definitions(
 
 nanobind_add_module(
   _ext
-  NB_STATIC STABLE_ABI LTO NOMINSIZE
+  NB_STATIC STABLE_ABI NOMINSIZE
   NB_DOMAIN mlx
   ${CMAKE_CURRENT_LIST_DIR}/src/bindings.cpp)
 

@@ -14,7 +14,7 @@ New Features
 Improvements
 ~~~~~~~~~~~~
 
-* Bump minimum supported MLX version to 0.32.3 and nanobind to >=3.0.1,<3.1.
+* Require MLX 0.32.5 or newer and build with nanobind >=3.0.1,<3.1.
 * Replace normal-operator SVD extraction with native CPU and Metal
   Golub-Kahan bases and a direct projected SVD. Reconstruct requested vectors
   on the selected device and skip unrequested vector families.
@@ -24,7 +24,8 @@ Improvements
 Packaging
 ~~~~~~~~~
 
-* None.
+* Compile the sparse kernels once in the native library and link the Python
+  extension against it. Source builds locate MLX without initializing a GPU.
 
 Backwards incompatible changes
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -48,6 +49,11 @@ Deprecations
 
 Bug fixes
 ~~~~~~~~~
+
+* Guard sparse coordinate accesses in CPU and Metal materialization, products,
+  conversions, and reductions. Discard invalid entries at full index width,
+  skip nonfinite discarded values, and return zero value gradients. Keep
+  unused conversion slots initialized and excluded from chained operations.
 
 * Verify declared sorted and canonical formats in CSR, CSC, and COO full
   validation. Reject duplicate or unsorted entries that contradict a flag,
@@ -73,6 +79,9 @@ Bug fixes
 Tests
 ~~~~~
 
+* Cover invalid indices across formats, value and index dtypes, empty axes,
+  nonfinite values, conversion chains, sparse products, and native autodiff.
+
 * Check experimental warning locations, runtime and environment controls,
   nested calls, numerical result preservation, and signature-aware registry
   matching. Validate overload and method dispatch with Plum when installed.
@@ -92,6 +101,8 @@ Tests
 
 Benchmarks
 ~~~~~~~~~~
+
+* Add valid-input CPU and Metal timings for index guard comparisons.
 
 * Add cooperative CSR product and row-sum GPU timings.
 * Add spectral extraction timings and residual measurements for square, tall,

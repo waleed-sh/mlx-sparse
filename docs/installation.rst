@@ -22,6 +22,18 @@ macOS wheels include the native extension and the Metal library needed for CPU
 and Apple Silicon GPU sparse kernels. Linux wheels include the native extension
 and CPU kernels only.
 
+On M5 Macs running macOS 26.0 or 26.1, the default MLX 0.32.5 wheel selects
+GPU matrix multiplication kernels that require macOS 26.2. Install the macOS 15
+arm64 build of MLX in the active environment to use the GPU on those systems.
+See `MLX issue 4525 <https://github.com/ml-explore/mlx/issues/4525>`_.
+
+.. code-block:: bash
+
+   mlx_wheels=$(mktemp -d)
+   python -m pip download --only-binary=:all: --platform macosx_15_0_arm64 \
+       --dest "$mlx_wheels" "mlx==0.32.5"
+   python -m pip install --no-index --find-links "$mlx_wheels" --force-reinstall "mlx==0.32.5"
+
 .. note::
 
    GPU support in this version is Apple Silicon Metal only. CUDA is not
@@ -56,9 +68,9 @@ Requirements
        Sparse BLAS backends.
    * - Python ≥ 3.10
      - Tested under Python 3.12 in CI.
-   * - MLX ≥ 0.32.3
-     - Installed automatically by ``pip install mlx-sparse``. Source builds use
-       ``python -m mlx --cmake-dir`` to locate the MLX package.
+   * - MLX ≥ 0.32.5
+     - Installed automatically by ``pip install mlx-sparse``. Source builds
+       locate MLX through the Python interpreter running the build.
    * - NumPy ≥ 1.26
      - Used for host-side conversions, constructors, validation, and fallback
        sparse kernels.
@@ -66,7 +78,7 @@ Requirements
      - Required only when building from source.
    * - nanobind ≥ 3.0.1, < 3.1
      - Python/C++ binding layer used by source builds. The version range matches
-       the binding ABI used by MLX 0.32.3.
+       the binding ABI used by MLX 0.32.5.
 
 
 Local install

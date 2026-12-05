@@ -1,6 +1,5 @@
 import os
 import platform
-import subprocess
 import sys
 from pathlib import Path
 
@@ -28,17 +27,7 @@ class SparseCMakeBuild(extension.CMakeBuild):
 
 if __name__ == "__main__":
     cmake_args = os.environ.get("CMAKE_ARGS", "")
-    mlx_cmake_dir = subprocess.check_output(
-        [sys.executable, "-m", "mlx", "--cmake-dir"],
-        text=True,
-    ).strip()
-    nanobind_cmake_dir = subprocess.check_output(
-        [sys.executable, "-m", "nanobind", "--cmake_dir"],
-        text=True,
-    ).strip()
     python_arg = f"-DPython_EXECUTABLE={sys.executable}"
-    mlx_arg = f"-DMLX_DIR={mlx_cmake_dir}"
-    nanobind_arg = f"-Dnanobind_DIR={nanobind_cmake_dir}"
     cmake_platform_args: list[str] = []
     if platform.system() == "Darwin":
         deployment_target = os.environ.setdefault("MACOSX_DEPLOYMENT_TARGET", "14.0")
@@ -54,8 +43,6 @@ if __name__ == "__main__":
             "-UFIND_PACKAGE_MESSAGE_DETAILS_MLX",
             "-Unanobind_DIR",
             python_arg,
-            mlx_arg,
-            nanobind_arg,
         )
         if part
     )
