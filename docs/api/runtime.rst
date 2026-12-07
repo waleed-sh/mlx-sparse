@@ -12,9 +12,9 @@ operation-family parallel gates.
 
    import mlx_sparse as ms
 
-   print(ms.runtime.N_THREADS)
+   print(ms.config.CPU_THREADS)   # "auto" on a fresh import without overrides
+   print(ms.runtime.N_THREADS)    # resolved CPU worker budget
 
-   ms.runtime.N_THREADS = 8
    ms.runtime.SPGEMM_PARALLEL = True
    ms.runtime.SPGEMM_THREADS = "inherit"
    ms.runtime.SOLVER_PARALLEL = False
@@ -28,18 +28,28 @@ operation-family parallel gates.
 Direct controls
 ---------------
 
-The common runtime controls are module attributes. Reading them returns the
-effective value that kernels should use. Assigning them validates and updates
-the underlying package configuration and synchronized ``MLX_SPARSE_*``
-environment variable.
+The common runtime controls are module attributes. Reading a thread control
+returns its resolved worker budget. Assignment validates the setting and
+updates the underlying package configuration and synchronized
+``MLX_SPARSE_*`` environment variable.
 
-For native CPU same-format CSR, COO, and CSC sparse-sparse products,
-``SPGEMM_THREADS`` is a fixed worker count. The implementation partitions
-independent output rows or columns across that count and does not change the
-number of workers based on matrix size, density, or estimated work. Very small
-outputs may assign empty ranges to some workers rather than silently reducing
-the configured count. Use ``SPGEMM_THREADS = 1`` or
-``SPGEMM_PARALLEL = False`` to force the serial Gustavson/SPA path.
+For native CPU sparse-dense products, the default ``N_THREADS = "auto"``
+uses the resolved count as a ceiling. A call can use fewer workers based on
+the number of stored entries, output rows, dense RHS columns, batch size and
+the available independent output ranges. Reading ``N_THREADS`` gives the
+ceiling. Use ``with ms.runtime.context(n_threads=1):`` and evaluate the result
+inside the context to measure serial execution. A positive integer requests
+a fixed worker budget. Memory-bound scatter paths can cap the number of
+partitions, and small or unsuitable coordinate layouts can run serially.
+
+Native CPU same-format CSR, COO and CSC sparse-sparse products use
+``SPGEMM_THREADS``. An integer fixes the requested worker count. When the
+right operand is a stored sparse column vector and the budget is automatic,
+CSR and COO choose a count from the estimated contributing entries per output
+row. CSC has one output column to assemble and uses one worker. General
+matrix products partition the independent output rows or columns using the
+configured count. Use ``SPGEMM_THREADS = 1`` or ``SPGEMM_PARALLEL = False``
+to force serial assembly.
 
 .. list-table::
    :header-rows: 1
@@ -48,8 +58,8 @@ the configured count. Use ``SPGEMM_THREADS = 1`` or
      - Read value
      - Accepted writes
    * - ``N_THREADS``
-     - Resolved package-wide CPU worker count.
-     - Positive integer or ``"auto"``.
+     - Resolved package-wide CPU worker budget.
+     - ``"auto"`` (default) or a positive integer.
    * - ``SPGEMM_PARALLEL``
      - Whether CPU SpGEMM parallelism is enabled.
      - Boolean-like value.

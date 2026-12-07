@@ -35,6 +35,8 @@ bool spgemm_parallel_enabled();
 bool solver_parallel_enabled();
 int configured_cpu_worker_count();
 int configured_spgemm_worker_count();
+int sparse_vector_product_workers(size_t matrix_nnz, size_t vector_nnz,
+                                  int vector_length, int independent);
 int configured_solver_worker_count();
 std::vector<CpuRange> equal_cpu_ranges(int n_items, int partitions);
 std::vector<CpuRange> weighted_cpu_ranges(const std::vector<int64_t> &row_work,
@@ -78,8 +80,18 @@ void parallel_for_cpu_ranges_indexed(const std::vector<CpuRange> &ranges,
     }
   };
 
-  for (size_t i = 1; i < ranges.size(); ++i) {
-    workers.emplace_back(run_range, i, ranges[i]);
+  // A launch can fail after earlier threads have started. Join those threads
+  // before unwinding so their references remain valid.
+  try {
+    for (size_t i = 1; i < ranges.size(); ++i) {
+      workers.emplace_back(run_range, i, ranges[i]);
+    }
+  } catch (...) {
+    failed.store(true, std::memory_order_relaxed);
+    for (auto &worker : workers) {
+      worker.join();
+    }
+    throw;
   }
   run_range(size_t{0}, ranges[0]);
   for (auto &worker : workers) {

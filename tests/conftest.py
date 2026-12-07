@@ -66,6 +66,18 @@ def mx(mlx_test_device):
 
 
 @pytest.fixture
+def dense_reference_matmul():
+    """Float32 dense reference for small matrices on the selected device."""
+    mx = pytest.importorskip("mlx.core")
+
+    def matmul(lhs, rhs):
+        # Make the contraction explicit so MLX cannot truncate inputs to TF32.
+        return mx.sum(lhs[..., None] * rhs[..., None, :, :], axis=-2)
+
+    return matmul
+
+
+@pytest.fixture
 def scipy_sparse():
     return pytest.importorskip("scipy.sparse")
 

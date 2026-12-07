@@ -376,8 +376,8 @@ v0.0.4b1.  The sweep used batch size ``4``, RHS width ``8`` for matmul, sizes
      - ``1.123x``
      - ``0.973x``
 
-Non-batched COO/CSC forward dense products remain serial because they scatter
-into shared dense output rows.
+The v0.0.4b1 measurements used serial non-batched COO/CSC forward products.
+The current CPU scheduling policy is described in :doc:`execution_model`.
 
 Constructors, conversions, and canonicalization
 -----------------------------------------------

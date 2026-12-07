@@ -22,7 +22,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "common/common.h"
+#include "common/cpu_scatter_product.h"
 #include "common/vmap.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/cpu/encoder.h"
@@ -73,6 +73,28 @@ private:
   int n_cols_;
 };
 
+template <typename I>
+void csc_long_column_matvec(const float *data, const I *indices, const I *ptr,
+                            const float *rhs, float *out, int rows, int cols) {
+  std::fill_n(out, rows, 0.0f);
+  for (int col = 0; col < cols; ++col) {
+    const float value = rhs[col];
+    const I end = ptr[col + 1];
+    // Unrolling overlaps independent stores while preserving duplicate order.
+#if defined(__clang__)
+#pragma clang loop unroll_count(8)
+#elif defined(__GNUC__)
+#pragma GCC unroll 8
+#endif
+    for (I p = ptr[col]; p < end; ++p) {
+      const I row = indices[p];
+      if (sparse_index_in_range(row, rows)) {
+        out[row] += data[p] * value;
+      }
+    }
+  }
+}
+
 template <typename T, typename I>
 void csc_matvec_cpu_impl(const mx::array &data, const mx::array &indices,
                          const mx::array &indptr, const mx::array &x,
@@ -80,6 +102,12 @@ void csc_matvec_cpu_impl(const mx::array &data, const mx::array &indices,
                          mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
+  const int workers =
+      (data.size() < 32768 || n_cols == 1)
+          ? 1
+          : cpu_product_workers(data.size(),
+                                static_cast<int64_t>(n_rows) + n_cols, 1, 1,
+                                std::max(n_rows, n_cols));
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
   encoder.set_input_array(indices);
@@ -91,36 +119,37 @@ void csc_matvec_cpu_impl(const mx::array &data, const mx::array &indices,
                     indices = mx::array::unsafe_weak_copy(indices),
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     x = mx::array::unsafe_weak_copy(x),
-                    out = mx::array::unsafe_weak_copy(out), n_rows,
-                    n_cols]() mutable {
-    using AccT = typename Accumulator<T>::Type;
+                    out = mx::array::unsafe_weak_copy(out), n_rows, n_cols,
+                    workers]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
     const auto *x_ptr = x.data<T>();
     auto *out_ptr = out.data<T>();
+    if (parallel_csc_product(data_ptr, indices_ptr, indptr_ptr, x_ptr, out_ptr,
+                             n_rows, n_cols, 1, data.size(), workers)) {
+      return;
+    }
 
-    if constexpr (std::is_same_v<AccT, T>) {
-      std::fill(out_ptr, out_ptr + n_rows, T{});
-      for (int col = 0; col < n_cols; ++col) {
-        const T x_value = x_ptr[col];
-        for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
-          out_ptr[indices_ptr[p]] += data_ptr[p] * x_value;
-        }
+    if constexpr (std::is_same_v<T, float>) {
+      // Long columns amortize unrolling. Check each index during the scatter
+      // to avoid a separate pass over the index array.
+      if (data.size() >= 4096 && n_cols > 1 &&
+          data.size() >= static_cast<size_t>(n_cols) * 32) {
+        csc_long_column_matvec(data_ptr, indices_ptr, indptr_ptr, x_ptr,
+                               out_ptr, n_rows, n_cols);
+        return;
       }
+    }
+
+    if (data.size() >= 4096 && data.size() >= static_cast<size_t>(n_cols) &&
+        static_cast<int64_t>(n_cols) <= static_cast<int64_t>(n_rows) * 4 &&
+        sparse_indices_in_range(indices_ptr, data.size(), n_rows)) {
+      csc_vector_scatter<false>(data_ptr, indices_ptr, indptr_ptr, x_ptr,
+                                out_ptr, n_rows, n_cols);
     } else {
-      std::vector<AccT> accum(static_cast<size_t>(n_rows),
-                              Accumulator<T>::zero());
-      for (int col = 0; col < n_cols; ++col) {
-        const T x_value = x_ptr[col];
-        for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
-          accum[static_cast<size_t>(indices_ptr[p])] +=
-              multiply_accumulate<T>(data_ptr[p], x_value);
-        }
-      }
-      for (int row = 0; row < n_rows; ++row) {
-        out_ptr[row] = Accumulator<T>::cast(accum[static_cast<size_t>(row)]);
-      }
+      csc_vector_scatter<true>(data_ptr, indices_ptr, indptr_ptr, x_ptr,
+                               out_ptr, n_rows, n_cols);
     }
   });
 }

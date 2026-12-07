@@ -12,7 +12,7 @@
 #include <vector>
 
 #include "common/common.h"
-#include "common/cpu_parallel.h"
+#include "common/cpu_scatter_product.h"
 #include "common/vmap.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/cpu/encoder.h"
@@ -65,14 +65,15 @@ private:
   int rhs_cols_;
 };
 
-template <typename T, typename I>
+template <int FixedWidth, typename T, typename I>
 void csc_batched_matmul_generic_loop(const T *data_ptr, const I *indices_ptr,
                                      const I *indptr_ptr, const T *rhs_ptr,
-                                     T *out_ptr, int n_cols, int batch_begin,
-                                     int batch_end, int rhs_cols,
+                                     T *out_ptr, int n_rows, int n_cols,
+                                     int batch_begin, int batch_end, int width,
                                      size_t per_batch_out,
                                      size_t per_batch_rhs) {
   using AccT = typename Accumulator<T>::Type;
+  const int rhs_cols = FixedWidth ? FixedWidth : width;
 
   if constexpr (std::is_same_v<AccT, T>) {
     const auto fill_begin = static_cast<size_t>(batch_begin) * per_batch_out;
@@ -84,6 +85,11 @@ void csc_batched_matmul_generic_loop(const T *data_ptr, const I *indices_ptr,
       for (int col = 0; col < n_cols; ++col) {
         const auto rhs_offset = rhs_batch + static_cast<size_t>(col) * rhs_cols;
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          // The atomic Metal kernel already checks the row; this path and the
+          // serial Metal kernel did not.
+          if (!sparse_index_in_range(indices_ptr[p], n_rows)) {
+            continue;
+          }
           const auto out_offset =
               out_batch + static_cast<size_t>(indices_ptr[p]) * rhs_cols;
           const T value = data_ptr[p];
@@ -103,6 +109,9 @@ void csc_batched_matmul_generic_loop(const T *data_ptr, const I *indices_ptr,
       for (int col = 0; col < n_cols; ++col) {
         const auto rhs_offset = rhs_batch + static_cast<size_t>(col) * rhs_cols;
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          if (!sparse_index_in_range(indices_ptr[p], n_rows)) {
+            continue;
+          }
           const auto out_offset =
               out_batch + static_cast<size_t>(indices_ptr[p]) * rhs_cols;
           const T value = data_ptr[p];
@@ -116,80 +125,6 @@ void csc_batched_matmul_generic_loop(const T *data_ptr, const I *indices_ptr,
     for (size_t i = fill_begin; i < fill_end; ++i) {
       out_ptr[i] = Accumulator<T>::cast(accum[i - fill_begin]);
     }
-  }
-}
-
-template <typename T, typename I, int RHSCols>
-void csc_batched_matmul_small_rhs_loop(const T *data_ptr, const I *indices_ptr,
-                                       const I *indptr_ptr, const T *rhs_ptr,
-                                       T *out_ptr, int n_cols, int batch_begin,
-                                       int batch_end, size_t per_batch_out,
-                                       size_t per_batch_rhs) {
-  using AccT = typename Accumulator<T>::Type;
-
-  if constexpr (std::is_same_v<AccT, T>) {
-    const auto fill_begin = static_cast<size_t>(batch_begin) * per_batch_out;
-    const auto fill_end = static_cast<size_t>(batch_end) * per_batch_out;
-    std::fill(out_ptr + fill_begin, out_ptr + fill_end, T{});
-    for (int batch = batch_begin; batch < batch_end; ++batch) {
-      const auto out_batch = static_cast<size_t>(batch) * per_batch_out;
-      const auto rhs_batch = static_cast<size_t>(batch) * per_batch_rhs;
-      for (int col = 0; col < n_cols; ++col) {
-        const auto rhs_offset = rhs_batch + static_cast<size_t>(col) * RHSCols;
-        for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
-          const auto out_offset =
-              out_batch + static_cast<size_t>(indices_ptr[p]) * RHSCols;
-          const T value = data_ptr[p];
-          for (int k = 0; k < RHSCols; ++k) {
-            out_ptr[out_offset + k] += value * rhs_ptr[rhs_offset + k];
-          }
-        }
-      }
-    }
-  } else {
-    const auto fill_begin = static_cast<size_t>(batch_begin) * per_batch_out;
-    const auto fill_end = static_cast<size_t>(batch_end) * per_batch_out;
-    std::vector<AccT> accum(fill_end - fill_begin, Accumulator<T>::zero());
-    for (int batch = batch_begin; batch < batch_end; ++batch) {
-      const auto out_batch = static_cast<size_t>(batch) * per_batch_out;
-      const auto rhs_batch = static_cast<size_t>(batch) * per_batch_rhs;
-      for (int col = 0; col < n_cols; ++col) {
-        const auto rhs_offset = rhs_batch + static_cast<size_t>(col) * RHSCols;
-        for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
-          const auto out_offset =
-              out_batch + static_cast<size_t>(indices_ptr[p]) * RHSCols;
-          const T value = data_ptr[p];
-          for (int k = 0; k < RHSCols; ++k) {
-            accum[out_offset - fill_begin + k] +=
-                multiply_accumulate<T>(value, rhs_ptr[rhs_offset + k]);
-          }
-        }
-      }
-    }
-    for (size_t i = fill_begin; i < fill_end; ++i) {
-      out_ptr[i] = Accumulator<T>::cast(accum[i - fill_begin]);
-    }
-  }
-}
-
-template <typename T, typename I>
-void csc_batched_matmul_run_range(const T *data_ptr, const I *indices_ptr,
-                                  const I *indptr_ptr, const T *rhs_ptr,
-                                  T *out_ptr, int n_cols, int rhs_cols,
-                                  size_t per_batch_out, size_t per_batch_rhs,
-                                  CpuRange batch_range) {
-  switch (rhs_cols) {
-  case 1:
-    csc_batched_matmul_small_rhs_loop<T, I, 1>(
-        data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr, n_cols,
-        batch_range.begin, batch_range.end, per_batch_out, per_batch_rhs);
-    break;
-  default:
-    csc_batched_matmul_generic_loop<T, I>(
-        data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr, n_cols,
-        batch_range.begin, batch_range.end, rhs_cols, per_batch_out,
-        per_batch_rhs);
-    break;
   }
 }
 
@@ -202,6 +137,9 @@ void csc_batched_matmul_cpu_impl(const mx::array &data,
                                  mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
+  const int workers =
+      cpu_product_workers(data.size(), static_cast<int64_t>(n_rows) + n_cols,
+                          rhs_cols, batch_size, batch_size);
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
   encoder.set_input_array(indices);
@@ -214,7 +152,7 @@ void csc_batched_matmul_cpu_impl(const mx::array &data,
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     rhs = mx::array::unsafe_weak_copy(rhs),
                     out = mx::array::unsafe_weak_copy(out), n_rows, n_cols,
-                    batch_size, rhs_cols]() mutable {
+                    batch_size, rhs_cols, workers]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
@@ -223,19 +161,78 @@ void csc_batched_matmul_cpu_impl(const mx::array &data,
     const size_t per_batch_out = static_cast<size_t>(n_rows) * rhs_cols;
     const size_t per_batch_rhs = static_cast<size_t>(n_cols) * rhs_cols;
 
-    const int workers = configured_cpu_worker_count();
-    if (workers <= 1 || batch_size <= 1) {
-      csc_batched_matmul_run_range<T, I>(
-          data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr, n_cols, rhs_cols,
-          per_batch_out, per_batch_rhs, {0, batch_size});
+    if ((rhs_cols == 1 || rhs_cols == 2) && n_rows > 0 && batch_size >= 2 &&
+        n_cols >= 65536 && n_cols >= static_cast<int64_t>(n_rows) * 4 &&
+        data.size() >= 32768 &&
+        data.size() <= static_cast<size_t>(n_cols) * 2 &&
+        data.size() <= (1 << 20)) {
+      std::unique_ptr<int[]> columns(new (std::nothrow) int[data.size()]);
+      if (columns) {
+        if (rhs_cols == 1) {
+          wide_csc_batch<1>(data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr,
+                            n_rows, n_cols, data.size(), batch_size, workers,
+                            columns.get());
+        } else {
+          wide_csc_batch<2>(data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr,
+                            n_rows, n_cols, data.size(), batch_size, workers,
+                            columns.get());
+        }
+        return;
+      }
+    }
+    if (rhs_cols == 1) {
+      const bool valid =
+          data.size() >= 4096 &&
+          sparse_indices_in_range(indices_ptr, data.size(), n_rows);
+      for_product_ranges(batch_size, workers, [&](CpuRange range) {
+        for (int batch = range.begin; batch < range.end; ++batch) {
+          const auto *x = rhs_ptr + static_cast<size_t>(batch) * per_batch_rhs;
+          auto *y = out_ptr + static_cast<size_t>(batch) * per_batch_out;
+          if (valid) {
+            csc_vector_scatter<false>(data_ptr, indices_ptr, indptr_ptr, x, y,
+                                      n_rows, n_cols);
+          } else {
+            csc_vector_scatter<true>(data_ptr, indices_ptr, indptr_ptr, x, y,
+                                     n_rows, n_cols);
+          }
+        }
+      });
       return;
     }
-
-    const auto ranges = equal_cpu_ranges(batch_size, workers);
-    parallel_for_cpu_ranges(ranges, [&](CpuRange range) {
-      csc_batched_matmul_run_range<T, I>(data_ptr, indices_ptr, indptr_ptr,
-                                         rhs_ptr, out_ptr, n_cols, rhs_cols,
-                                         per_batch_out, per_batch_rhs, range);
+    // One worker revisits the same coordinates for every batch. Validate
+    // them once, then keep both right-hand-side values in registers per column.
+    if (rhs_cols == 2 && workers == 1 && batch_size > 1 &&
+        data.size() >= 4096 &&
+        sparse_indices_in_range(indices_ptr, data.size(), n_rows)) {
+      for (int batch = 0; batch < batch_size; ++batch) {
+        const auto *x = rhs_ptr + static_cast<size_t>(batch) * per_batch_rhs;
+        auto *y = out_ptr + static_cast<size_t>(batch) * per_batch_out;
+        scatter_output_rows(y, {0, n_rows}, 2, [&](auto *accum) {
+          for (int col = 0; col < n_cols; ++col) {
+            const auto offset = static_cast<size_t>(col) * 2;
+            const T left = x[offset], right = x[offset + 1];
+            const I end = indptr_ptr[col + 1];
+            for (I p = indptr_ptr[col]; p < end; ++p) {
+              auto *dest = accum + static_cast<size_t>(indices_ptr[p]) * 2;
+              const T value = data_ptr[p];
+              dest[0] += multiply_accumulate<T>(value, left);
+              dest[1] += multiply_accumulate<T>(value, right);
+            }
+          }
+        });
+      }
+      return;
+    }
+    for_product_ranges(batch_size, workers, [&](CpuRange range) {
+      if (rhs_cols == 2) {
+        csc_batched_matmul_generic_loop<2>(
+            data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr, n_rows, n_cols,
+            range.begin, range.end, rhs_cols, per_batch_out, per_batch_rhs);
+      } else {
+        csc_batched_matmul_generic_loop<0>(
+            data_ptr, indices_ptr, indptr_ptr, rhs_ptr, out_ptr, n_rows, n_cols,
+            range.begin, range.end, rhs_cols, per_batch_out, per_batch_rhs);
+      }
     });
   });
 }

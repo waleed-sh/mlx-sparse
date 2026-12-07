@@ -225,7 +225,7 @@ def csr_batched_matvec(
     ext = extension()
     if ext is None:
         dense = _fallback.csr_todense(data, indices, indptr, shape)
-        return rhs @ mx.transpose(dense)
+        return _fallback.batched_dense_product(dense, rhs, vectors=True)
     return ext.csr_batched_matvec(data, indices, indptr, rhs, shape[0], shape[1])
 
 
@@ -239,7 +239,7 @@ def coo_batched_matvec(
     ext = extension()
     if ext is None:
         dense = _fallback.coo_todense(data, row, col, shape)
-        return rhs @ mx.transpose(dense)
+        return _fallback.batched_dense_product(dense, rhs, vectors=True)
     return ext.coo_batched_matvec(data, row, col, rhs, shape[0], shape[1])
 
 
@@ -253,7 +253,7 @@ def csc_batched_matvec(
     ext = extension()
     if ext is None:
         dense = _fallback.csc_todense(data, indices, indptr, shape)
-        return rhs @ mx.transpose(dense)
+        return _fallback.batched_dense_product(dense, rhs, vectors=True)
     return ext.csc_batched_matvec(data, indices, indptr, rhs, shape[0], shape[1])
 
 
@@ -332,7 +332,7 @@ def csr_batched_matmul(
     ext = extension()
     if ext is None:
         dense = _fallback.csr_todense(data, indices, indptr, shape)
-        return mx.matmul(dense[None, :, :], rhs)
+        return _fallback.batched_dense_product(dense, rhs, vectors=False)
     return ext.csr_batched_matmul(data, indices, indptr, rhs, shape[0], shape[1])
 
 
@@ -346,7 +346,7 @@ def coo_batched_matmul(
     ext = extension()
     if ext is None:
         dense = _fallback.coo_todense(data, row, col, shape)
-        return mx.matmul(dense[None, :, :], rhs)
+        return _fallback.batched_dense_product(dense, rhs, vectors=False)
     return ext.coo_batched_matmul(data, row, col, rhs, shape[0], shape[1])
 
 
@@ -360,7 +360,7 @@ def csc_batched_matmul(
     ext = extension()
     if ext is None:
         dense = _fallback.csc_todense(data, indices, indptr, shape)
-        return mx.matmul(dense[None, :, :], rhs)
+        return _fallback.batched_dense_product(dense, rhs, vectors=False)
     return ext.csc_batched_matmul(data, indices, indptr, rhs, shape[0], shape[1])
 
 

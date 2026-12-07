@@ -9,12 +9,20 @@ template <typename T, typename I>
     device const I *row [[buffer(0)]], device const I *col [[buffer(1)]],
     device const T *rhs [[buffer(2)]], device const T *cotangent [[buffer(3)]],
     device T *out [[buffer(4)]], constant int &rhs_cols [[buffer(5)]],
-    constant int &nnz [[buffer(6)]], uint p [[thread_position_in_grid]]) {
+    constant int &nnz [[buffer(6)]], constant int &n_rows [[buffer(7)]],
+    constant int &n_cols [[buffer(8)]], uint p [[thread_position_in_grid]]) {
   if (static_cast<int>(p) >= nnz) {
     return;
   }
-  const int rhs_offset = static_cast<int>(col[p]) * rhs_cols;
-  const int cot_offset = static_cast<int>(row[p]) * rhs_cols;
+  // The forward pass drops this entry, so the output does not depend on its
+  // value and the gradient is zero. Written rather than skipped: out has one
+  // slot per stored entry.
+  if (!coo_entry_in_range(row[p], col[p], n_rows, n_cols)) {
+    out[p] = T(0);
+    return;
+  }
+  const ulong rhs_offset = ulong(col[p]) * ulong(rhs_cols);
+  const ulong cot_offset = ulong(row[p]) * ulong(rhs_cols);
   typename sparse_accumulator<T>::type acc = sparse_accumulator<T>::zero();
   for (int k = 0; k < rhs_cols; ++k) {
     acc += sparse_multiply<T>(cotangent[cot_offset + k], rhs[rhs_offset + k]);
@@ -24,9 +32,10 @@ template <typename T, typename I>
 
 #define INSTANTIATE_COO_MATMUL_DATA_VJP(NAME, T, I)                            \
   template [[host_name("coo_matmul_data_vjp_" #NAME)]] [[kernel]] void         \
-  coo_matmul_data_vjp_kernel<T, I>(                                            \
-      device const I *, device const I *, device const T *, device const T *,  \
-      device T *, constant int &, constant int &, uint)
+  coo_matmul_data_vjp_kernel<T, I>(device const I *, device const I *,         \
+                                   device const T *, device const T *,         \
+                                   device T *, constant int &, constant int &, \
+                                   constant int &, constant int &, uint)
 
 INSTANTIATE_COO_MATMUL_DATA_VJP(float32_int32, float, int);
 INSTANTIATE_COO_MATMUL_DATA_VJP(float32_int64, float, long);

@@ -15,15 +15,13 @@
 #include "common/metal_common.h"
 
 template <typename T, typename I, typename O>
-[[kernel]] void csr_matmul_kernel(device const T *data [[buffer(0)]],
-                                  device const I *indices [[buffer(1)]],
-                                  device const I *indptr [[buffer(2)]],
-                                  device const T *rhs [[buffer(3)]],
-                                  device T *out [[buffer(4)]],
-                                  constant int &n_rows [[buffer(5)]],
-                                  constant int &rhs_cols [[buffer(6)]],
-                                  uint2 position [[thread_position_in_grid]],
-                                  uint2 grid_size [[threads_per_grid]]) {
+[[kernel]] void csr_matmul_kernel(
+    device const T *data [[buffer(0)]], device const I *indices [[buffer(1)]],
+    device const I *indptr [[buffer(2)]], device const T *rhs [[buffer(3)]],
+    device T *out [[buffer(4)]], constant int &n_rows [[buffer(5)]],
+    constant int &rhs_cols [[buffer(6)]], constant int &n_cols [[buffer(7)]],
+    uint2 position [[thread_position_in_grid]],
+    uint2 grid_size [[threads_per_grid]]) {
   const O tid = O(position.y) * grid_size.x + position.x;
   const O total = O(n_rows) * rhs_cols;
   if (tid >= total) {
@@ -35,6 +33,9 @@ template <typename T, typename I, typename O>
 
   typename sparse_accumulator<T>::type acc = sparse_accumulator<T>::zero();
   for (I p = indptr[row]; p < indptr[row + 1]; ++p) {
+    if (!sparse_index_in_range(indices[p], n_cols)) {
+      continue;
+    }
     acc += sparse_multiply<T>(data[p], rhs[O(indices[p]) * rhs_cols + rhs_col]);
   }
   out[tid] = sparse_accumulator<T>::cast(acc);
@@ -45,7 +46,7 @@ template <typename T, typename I, typename O>
     device const T *data [[buffer(0)]], device const I *indices [[buffer(1)]],
     device const I *indptr [[buffer(2)]], device const T *rhs [[buffer(3)]],
     device T *out [[buffer(4)]], constant int &n_rows [[buffer(5)]],
-    constant int &rhs_cols [[buffer(6)]],
+    constant int &rhs_cols [[buffer(6)]], constant int &n_cols [[buffer(7)]],
     uint2 group_id [[threadgroup_position_in_grid]],
     uint2 group_count [[threadgroups_per_grid]],
     uint lane [[thread_index_in_threadgroup]],
@@ -64,6 +65,9 @@ template <typename T, typename I, typename O>
   typename sparse_accumulator<T>::type acc = sparse_accumulator<T>::zero();
   for (I p = indptr[row] + static_cast<I>(lane); p < indptr[row + 1];
        p += 128) {
+    if (!sparse_index_in_range(indices[p], n_cols)) {
+      continue;
+    }
     acc += sparse_multiply<T>(data[p], rhs[O(indices[p]) * rhs_cols + rhs_col]);
   }
   const auto sum = sparse_cooperative_sum_128(acc, partial, simd_lane,
@@ -78,12 +82,13 @@ template <typename T, typename I, typename O>
   template [[host_name("csr_matmul_" #NAME)]] [[kernel]] void                  \
   csr_matmul_kernel<T, I, O>(device const T *, device const I *,               \
                              device const I *, device const T *, device T *,   \
-                             constant int &, constant int &, uint2, uint2);    \
+                             constant int &, constant int &, constant int &,   \
+                             uint2, uint2);                                    \
   template [[host_name("csr_matmul_vector_" #NAME)]] [[kernel]] void           \
   csr_matmul_vector_kernel<T, I, O>(                                           \
       device const T *, device const I *, device const I *, device const T *,  \
-      device T *, constant int &, constant int &, uint2, uint2, uint, uint,    \
-      uint, uint)
+      device T *, constant int &, constant int &, constant int &, uint2,       \
+      uint2, uint, uint, uint, uint)
 
 INSTANTIATE_CSR_MATMUL(float32_int32, float, int, uint);
 INSTANTIATE_CSR_MATMUL(float32_int32_large, float, int, size_t);

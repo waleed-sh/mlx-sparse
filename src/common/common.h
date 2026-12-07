@@ -67,6 +67,30 @@ template <> struct Accumulator<mx::bfloat16_t> {
   static mx::bfloat16_t cast(Type value) { return mx::bfloat16_t(value); }
 };
 
+// Compare coordinates at full width before narrowing or forming an address.
+template <typename I> inline bool sparse_index_in_range(I i, int n) {
+  using U = std::make_unsigned_t<I>;
+  // Shape dimensions are nonnegative. Unsigned comparison rejects negative
+  // indices and preserves the full index width with one comparison.
+  return static_cast<U>(i) < static_cast<U>(n);
+}
+
+// A contiguous scan can validate all gathers in a CPU partition at once.
+template <typename I>
+inline bool sparse_indices_in_range(const I *indices, size_t count,
+                                    int extent) {
+  bool valid = true;
+  for (size_t p = 0; p < count; ++p) {
+    valid &= sparse_index_in_range(indices[p], extent);
+  }
+  return valid;
+}
+
+template <typename I>
+inline bool coo_entry_in_range(I r, I c, int n_rows, int n_cols) {
+  return sparse_index_in_range(r, n_rows) && sparse_index_in_range(c, n_cols);
+}
+
 template <typename T>
 typename Accumulator<T>::Type multiply_accumulate(T lhs, T rhs) {
   using AccT = typename Accumulator<T>::Type;

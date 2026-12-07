@@ -17,11 +17,12 @@
 #include "sparse/coo_batched_matmul/coo_batched_matmul.h"
 #include "sparse/coo_matmul_data_vjp/coo_matmul_data_vjp.h"
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <type_traits>
 #include <vector>
 
-#include "common/common.h"
+#include "common/cpu_scatter_product.h"
 #include "common/vmap.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/cpu/encoder.h"
@@ -78,10 +79,25 @@ private:
 template <typename T, typename I>
 void coo_matmul_cpu_impl(const mx::array &data, const mx::array &row,
                          const mx::array &col, const mx::array &rhs,
-                         mx::array &out, int n_rows, int rhs_cols,
+                         mx::array &out, int n_rows, int n_cols, int rhs_cols,
                          mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
+  // The serial scatter already handles short inputs in a single pass.
+  const bool scalar_column = n_cols == 1 && rhs_cols == 1;
+  const bool small =
+      data.size() < 16384 ||
+      (rhs_cols == 1 &&
+       (data.size() < 32768 ||
+        (!scalar_column && data.size() < static_cast<size_t>(n_rows) &&
+         data.size() < 131072)));
+  const int workers =
+      small
+          ? 1
+          : cpu_product_workers(data.size(), n_rows, rhs_cols, 1,
+                                n_cols == 1 && (rhs_cols == 1 || rhs_cols == 8)
+                                    ? std::min(n_rows, 4)
+                                    : n_rows);
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
   encoder.set_input_array(row);
@@ -93,41 +109,127 @@ void coo_matmul_cpu_impl(const mx::array &data, const mx::array &row,
                     row = mx::array::unsafe_weak_copy(row),
                     col = mx::array::unsafe_weak_copy(col),
                     rhs = mx::array::unsafe_weak_copy(rhs),
-                    out = mx::array::unsafe_weak_copy(out), n_rows,
-                    rhs_cols]() mutable {
-    using AccT = typename Accumulator<T>::Type;
+                    out = mx::array::unsafe_weak_copy(out), n_rows, n_cols,
+                    rhs_cols, workers]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *row_ptr = row.data<I>();
     const auto *col_ptr = col.data<I>();
     const auto *rhs_ptr = rhs.data<T>();
     auto *out_ptr = out.data<T>();
-    const size_t out_size = static_cast<size_t>(n_rows) * rhs_cols;
-
-    if constexpr (std::is_same_v<AccT, T>) {
-      std::fill(out_ptr, out_ptr + out_size, T{});
-      for (size_t p = 0; p < data.size(); ++p) {
-        const auto out_offset = static_cast<size_t>(row_ptr[p]) * rhs_cols;
-        const auto rhs_offset = static_cast<size_t>(col_ptr[p]) * rhs_cols;
-        const T value = data_ptr[p];
-        for (int k = 0; k < rhs_cols; ++k) {
-          out_ptr[out_offset + k] += value * rhs_ptr[rhs_offset + k];
-        }
-      }
-    } else {
-      std::vector<AccT> accum(out_size, Accumulator<T>::zero());
-      for (size_t p = 0; p < data.size(); ++p) {
-        const auto out_offset = static_cast<size_t>(row_ptr[p]) * rhs_cols;
-        const auto rhs_offset = static_cast<size_t>(col_ptr[p]) * rhs_cols;
-        const T value = data_ptr[p];
-        for (int k = 0; k < rhs_cols; ++k) {
-          accum[out_offset + k] +=
-              multiply_accumulate<T>(value, rhs_ptr[rhs_offset + k]);
-        }
-      }
-      for (size_t i = 0; i < out_size; ++i) {
-        out_ptr[i] = Accumulator<T>::cast(accum[i]);
+    const size_t nnz = data.size();
+    // Raw COO can contain arbitrary triplet order, duplicates and invalid
+    // coordinates. Only ordered rows admit disjoint slices of the input.
+    bool unique_column = rhs_cols == 1 && n_cols == 1 && nnz >= 4096 &&
+                         sparse_index_in_range(row_ptr[0], n_rows) &&
+                         sparse_index_in_range(row_ptr[nnz - 1], n_rows) &&
+                         col_ptr[0] == 0;
+    if (unique_column) {
+      for (size_t p = 1; p < nnz; ++p) {
+        unique_column &= (row_ptr[p - 1] < row_ptr[p]) & (col_ptr[p] == 0);
       }
     }
+    const bool split =
+        workers > 1 && nnz / workers >= 4096 &&
+        (unique_column || std::is_sorted(row_ptr, row_ptr + nnz));
+    auto compute = [&](CpuRange rows, size_t begin, size_t end) {
+      scatter_output_rows(out_ptr, rows, rhs_cols, [&](auto *accum) {
+        if (n_cols == 1 && rhs_cols == 8) {
+          // A sparse column scales the same eight values at every stored
+          // position. Keep them local and accumulate duplicates in order.
+          std::array<T, 8> x;
+          std::copy_n(rhs_ptr, x.size(), x.begin());
+          for (size_t p = begin; p < end; ++p) {
+            const I row = row_ptr[p];
+            if (sparse_index_in_range(row, n_rows) && col_ptr[p] == 0) {
+              auto *dest = accum + static_cast<size_t>(row - rows.begin) * 8;
+              scatter_product_lanes(dest, data_ptr[p], x.data(), 8);
+            }
+          }
+          return;
+        }
+        if (rhs_cols == 1 && n_cols == 1) {
+          const T x = rhs_ptr[0];
+          if (unique_column) {
+            for (size_t p = begin; p < end; ++p) {
+              accum[row_ptr[p] - rows.begin] =
+                  Accumulator<T>::zero() +
+                  multiply_accumulate<T>(data_ptr[p], x);
+            }
+            return;
+          }
+          for (size_t p = begin; p < end; ++p) {
+            if (sparse_index_in_range(row_ptr[p], n_rows) && col_ptr[p] == 0) {
+              accum[row_ptr[p] - rows.begin] +=
+                  multiply_accumulate<T>(data_ptr[p], x);
+            }
+          }
+          return;
+        }
+        if (rhs_cols == 1 &&
+            nnz >= static_cast<size_t>(n_rows) * (nnz >= 65536 ? 2 : 4)) {
+          // Keep the sum of a run of equal rows in a register. Loading its
+          // previous value also handles noncontiguous runs in unordered COO.
+          for (size_t p = begin; p < end;) {
+            const I row = row_ptr[p];
+            if (!sparse_index_in_range(row, n_rows)) {
+              ++p;
+              continue;
+            }
+            auto &output = accum[row - rows.begin];
+            auto sum = output;
+            do {
+              const I col = col_ptr[p];
+              if (sparse_index_in_range(col, n_cols)) {
+                sum += multiply_accumulate<T>(data_ptr[p], rhs_ptr[col]);
+              }
+              ++p;
+            } while (p < end && row_ptr[p] == row);
+            output = sum;
+          }
+          return;
+        }
+        if (rhs_cols == 1) {
+          for (size_t p = begin; p < end; ++p) {
+            if (coo_entry_in_range(row_ptr[p], col_ptr[p], n_rows, n_cols)) {
+              accum[row_ptr[p] - rows.begin] +=
+                  multiply_accumulate<T>(data_ptr[p], rhs_ptr[col_ptr[p]]);
+            }
+          }
+          return;
+        }
+        for (size_t p = begin; p < end; ++p) {
+          if (!coo_entry_in_range(row_ptr[p], col_ptr[p], n_rows, n_cols)) {
+            continue;
+          }
+          const size_t r = static_cast<size_t>(row_ptr[p] - rows.begin);
+          const size_t c = static_cast<size_t>(col_ptr[p]);
+          scatter_product_lanes(accum + r * rhs_cols, data_ptr[p],
+                                rhs_ptr + c * rhs_cols, rhs_cols);
+        }
+      });
+    };
+    if (!split) {
+      compute({0, n_rows}, 0, nnz);
+      return;
+    }
+    // Align nonzero quantiles to whole rows. On very tall inputs distribute
+    // output initialization across the workers as well.
+    auto row_cut = [&](int part) {
+      if (part == workers || nnz < static_cast<size_t>(n_rows)) {
+        return static_cast<int>(product_cut(n_rows, part, workers));
+      }
+      return part == 0
+                 ? 0
+                 : static_cast<int>(std::clamp<I>(
+                       row_ptr[product_cut(nnz, part, workers)], 0, n_rows));
+    };
+    run_cpu_product_tasks(workers, [&](int part) {
+      const CpuRange rows{row_cut(part), row_cut(part + 1)};
+      const auto begin =
+          std::lower_bound(row_ptr, row_ptr + nnz, I(rows.begin));
+      const auto end = std::lower_bound(begin, row_ptr + nnz, I(rows.end));
+      compute(rows, begin - row_ptr, end - row_ptr);
+    });
   });
 }
 
@@ -149,10 +251,10 @@ void COOMatMul::eval_cpu(const std::vector<mx::array> &inputs,
   if (data.dtype() == DTYPE) {                                                 \
     if (row.dtype() == mx::int32) {                                            \
       coo_matmul_cpu_impl<TYPE, int32_t>(data, row, col, rhs, out, n_rows_,    \
-                                         rhs_cols_, stream());                 \
+                                         n_cols_, rhs_cols_, stream());        \
     } else {                                                                   \
       coo_matmul_cpu_impl<TYPE, int64_t>(data, row, col, rhs, out, n_rows_,    \
-                                         rhs_cols_, stream());                 \
+                                         n_cols_, rhs_cols_, stream());        \
     }                                                                          \
     return;                                                                    \
   }
@@ -206,6 +308,8 @@ void COOMatMul::eval_gpu(const std::vector<mx::array> &inputs,
     encoder.set_bytes(rhs_cols_, 5);
     auto total = static_cast<int>(data.size() * rhs_cols_);
     encoder.set_bytes(total, 6);
+    encoder.set_bytes(n_rows_, 7);
+    encoder.set_bytes(n_cols_, 8);
     auto threads = std::max<size_t>(data.size() * rhs_cols_, 1);
     auto group = std::min(threads, kernel->maxTotalThreadsPerThreadgroup());
     encoder.dispatch_threads(MTL::Size(threads, 1, 1), MTL::Size(group, 1, 1));
@@ -225,6 +329,7 @@ void COOMatMul::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_bytes(rhs_cols_, 6);
   auto nnz = static_cast<int>(data.size());
   encoder.set_bytes(nnz, 7);
+  encoder.set_bytes(n_cols_, 8);
   encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
 }
 #else

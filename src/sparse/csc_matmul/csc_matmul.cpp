@@ -12,7 +12,7 @@
 #include <type_traits>
 #include <vector>
 
-#include "common/common.h"
+#include "common/cpu_scatter_product.h"
 #include "common/vmap.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/cpu/encoder.h"
@@ -70,6 +70,12 @@ void csc_matmul_cpu_impl(const mx::array &data, const mx::array &indices,
                          mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
+  const int workers =
+      (data.size() < 32768 || (n_cols == 1 && rhs_cols < 4))
+          ? 1
+          : cpu_product_workers(data.size(),
+                                static_cast<int64_t>(n_rows) + n_cols, rhs_cols,
+                                1, std::max(n_rows, n_cols));
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
   encoder.set_input_array(indices);
@@ -82,13 +88,32 @@ void csc_matmul_cpu_impl(const mx::array &data, const mx::array &indices,
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     rhs = mx::array::unsafe_weak_copy(rhs),
                     out = mx::array::unsafe_weak_copy(out), n_rows, n_cols,
-                    rhs_cols]() mutable {
+                    rhs_cols, workers]() mutable {
     using AccT = typename Accumulator<T>::Type;
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
     const auto *rhs_ptr = rhs.data<T>();
     auto *out_ptr = out.data<T>();
+    if (parallel_csc_product(data_ptr, indices_ptr, indptr_ptr, rhs_ptr,
+                             out_ptr, n_rows, n_cols, rhs_cols, data.size(),
+                             workers)) {
+      return;
+    }
+    if (n_rows == 1 && rhs_cols == 8) {
+      std::array<AccT, 8> sums{};
+      for (int col = 0; col < n_cols; ++col) {
+        const auto *v = rhs_ptr + static_cast<size_t>(col) * 8;
+        for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          if (indices_ptr[p] == 0) {
+            scatter_product_lanes(sums.data(), data_ptr[p], v, 8);
+          }
+        }
+      }
+      std::transform(sums.begin(), sums.end(), out_ptr, Accumulator<T>::cast);
+      return;
+    }
+
     const size_t out_size = static_cast<size_t>(n_rows) * rhs_cols;
 
     if constexpr (std::is_same_v<AccT, T>) {
@@ -96,6 +121,10 @@ void csc_matmul_cpu_impl(const mx::array &data, const mx::array &indices,
       for (int col = 0; col < n_cols; ++col) {
         const auto rhs_offset = static_cast<size_t>(col) * rhs_cols;
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          // The Metal kernel already checks the row; this path did not.
+          if (!sparse_index_in_range(indices_ptr[p], n_rows)) {
+            continue;
+          }
           const auto out_offset =
               static_cast<size_t>(indices_ptr[p]) * rhs_cols;
           const T value = data_ptr[p];
@@ -109,6 +138,9 @@ void csc_matmul_cpu_impl(const mx::array &data, const mx::array &indices,
       for (int col = 0; col < n_cols; ++col) {
         const auto rhs_offset = static_cast<size_t>(col) * rhs_cols;
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          if (!sparse_index_in_range(indices_ptr[p], n_rows)) {
+            continue;
+          }
           const auto out_offset =
               static_cast<size_t>(indices_ptr[p]) * rhs_cols;
           const T value = data_ptr[p];

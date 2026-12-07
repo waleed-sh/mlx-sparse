@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "common/common.h"
-#include "common/cpu_parallel.h"
+#include "common/cpu_product.h"
 #include "common/metal_dispatch.h"
 #include "common/vmap.h"
 #include "mlx/allocator.h"
@@ -86,7 +86,9 @@ void csr_batched_matvec_cpu_impl(const mx::array &data,
                                  mx::array &out, int n_rows, int n_cols,
                                  int batch_size, mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
-  const int requested_workers = configured_cpu_worker_count();
+  const int workers =
+      cpu_product_workers(data.size(), n_rows, 1, batch_size,
+                          static_cast<int64_t>(batch_size) * n_rows);
 
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
@@ -100,48 +102,32 @@ void csr_batched_matvec_cpu_impl(const mx::array &data,
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     rhs = mx::array::unsafe_weak_copy(rhs),
                     out = mx::array::unsafe_weak_copy(out), n_rows, n_cols,
-                    batch_size, requested_workers]() mutable {
+                    batch_size, workers]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
     const auto *rhs_ptr = rhs.data<T>();
     auto *out_ptr = out.data<T>();
 
-    auto compute_items = [&](CpuRange range) {
-      for (int item = range.begin; item < range.end; ++item) {
-        const int batch = item / n_rows;
-        const int row = item - batch * n_rows;
-        const auto rhs_batch = static_cast<size_t>(batch) * n_cols;
-        const auto out_batch = static_cast<size_t>(batch) * n_rows;
+    auto compute_rows = [&](int batch, int first, int last) {
+      const auto rhs_batch = static_cast<size_t>(batch) * n_cols;
+      const auto out_batch = static_cast<size_t>(batch) * n_rows;
+      for (int row = first; row < last; ++row) {
         typename Accumulator<T>::Type acc = Accumulator<T>::zero();
         for (I p = indptr_ptr[row]; p < indptr_ptr[row + 1]; ++p) {
-          acc += multiply_accumulate<T>(
-              data_ptr[p],
-              rhs_ptr[rhs_batch + static_cast<size_t>(indices_ptr[p])]);
+          // The stored index selects an element of this batch's dense operand,
+          // so the bound is the column count that is already in hand.
+          const I col = indices_ptr[p];
+          if (sparse_index_in_range(col, n_cols)) {
+            acc += multiply_accumulate<T>(
+                data_ptr[p], rhs_ptr[rhs_batch + static_cast<size_t>(col)]);
+          }
         }
         out_ptr[out_batch + row] = Accumulator<T>::cast(acc);
       }
     };
 
-    const int total_items = n_rows * batch_size;
-    if (requested_workers <= 1 || total_items <= 0) {
-      compute_items({0, total_items});
-      return;
-    }
-
-    std::vector<int64_t> item_work(static_cast<size_t>(total_items));
-    for (int item = 0; item < total_items; ++item) {
-      const int row = item % n_rows;
-      item_work[static_cast<size_t>(item)] =
-          static_cast<int64_t>(indptr_ptr[row + 1] - indptr_ptr[row]);
-    }
-    const auto ranges =
-        cpu_ranges_for_output_work(item_work, requested_workers);
-    if (ranges.size() <= 1) {
-      compute_items({0, total_items});
-      return;
-    }
-    parallel_for_cpu_ranges(ranges, compute_items);
+    for_csr_product_rows(indptr_ptr, n_rows, batch_size, workers, compute_rows);
   });
 }
 

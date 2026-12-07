@@ -24,7 +24,7 @@ template <typename I>
   }
 
   const int r = static_cast<int>(row[p]);
-  if (r == static_cast<int>(col[p]) && r >= 0 && r < diag_size) {
+  if (row[p] == col[p] && sparse_index_in_range(row[p], diag_size)) {
     device atomic_float *atomic_out =
         reinterpret_cast<device atomic_float *>(out);
     atomic_fetch_add_explicit(&atomic_out[r], data[p], memory_order_relaxed);

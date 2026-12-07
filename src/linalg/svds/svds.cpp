@@ -36,6 +36,7 @@
 #include "mlx/backend/metal/device.h"
 #endif
 
+#include "linalg/common/basis_matmul.h"
 #include "linalg/common/common.h"
 
 namespace mlx_sparse {
@@ -222,7 +223,8 @@ csr_svds_impl(const mx::array &data, const mx::array &indices,
   }
   // Retain all projection corrections and continuation couplings using
   // sparse products already computed while building the bases.
-  auto projected = mx::matmul(left_t, mx::transpose(images_t, stream), stream);
+  auto projected =
+      basis_matmul(left_t, mx::transpose(images_t, stream), stream);
   const bool vectors = compute_u || compute_v;
   auto small = mx::linalg::svd(projected, vectors, cpu);
   auto singular = vectors ? small[1] : small[0];
@@ -236,11 +238,11 @@ csr_svds_impl(const mx::array &data, const mx::array &indices,
   auto vh = mx::zeros({0, n_cols}, mx::float32, stream);
   if (compute_u) {
     auto selected_u = mx::take(small[0], selected, 1, stream);
-    u = mx::matmul(mx::transpose(left_t, stream), selected_u, stream);
+    u = basis_matmul(mx::transpose(left_t, stream), selected_u, stream);
   }
   if (compute_v) {
     auto selected_vh = mx::take(small[2], selected, 0, stream);
-    vh = mx::matmul(selected_vh, right_t, stream);
+    vh = basis_matmul(selected_vh, right_t, stream);
   }
   return {u, s, vh};
 }

@@ -1,10 +1,9 @@
 Multi-threaded execution model
 ==============================
 
-This page describes the native CPU execution model as of mlx-sparse v0.0.4b1.
-It is intentionally specific.  Some sparse kernels are
-parallel, some are faster but still serial, and some candidate parallel paths
-were measured and rejected.
+This page describes how native CPU kernels schedule sparse products,
+structural operations and solvers. Historical measurements are in
+:doc:`performance_results`.
 
 Core model
 ----------
@@ -15,19 +14,22 @@ by itself, shard a sparse row loop, column loop, nonzero loop, or solver
 recurrence over CPU cores.  mlx-sparse adds its own native worker partitions
 inside selected CPU kernels.
 
-As of v0.0.4b1, the rules are:
+The following rules apply to native CPU workers.
 
 * Worker tasks use already-materialized raw input and output pointers.
 * Worker tasks use local scratch or private destination ranges.
 * Worker tasks join before the native host operation returns.
 * Worker tasks do not enqueue nested MLX operations.
-* Fixed-worker kernels use the configured worker count.  They do not silently
-  choose a different count from matrix size, density, or output density.
+* Fixed-shape CSR, COO and CSC dense products can choose a smaller partition
+  count within the automatic CPU worker budget. An explicit integer requests
+  a fixed count wherever the product has enough independent work.
+* Same-format sparse-sparse products use their configured SpGEMM count.
+  Products with a stored sparse column operand can use a smaller automatic
+  budget based on the expected number of contributing entries.
 * ``CPU_THREADS=1`` remains the first-class serial regression target.
 
-That fixed-worker policy makes behavior predictable.  It also means tiny
-matrices can slow down under multi-worker settings because thread launch and
-join overhead can exceed useful sparse work.
+On tiny matrices, thread launch and join overhead can exceed useful sparse
+work. The automatic sparse-dense scheduler can run those products serially.
 
 Runtime controls
 ----------------
@@ -95,7 +97,11 @@ In Python:
        serial_C = A @ B
 
 ``SPGEMM_THREADS=1`` and ``SPGEMM_PARALLEL=False`` both force the serial
-Gustavson/SPA host path.
+Gustavson/SPA host path. In automatic mode a stored sparse column operand
+can also select serial execution. CSR and COO estimate scalar products from
+the number of stored matrix entries and the fraction of active vector
+coordinates. The estimate must cover the cost of partitioning and merging
+the output rows. CSC has a single independently owned output column.
 
 Solver workers
 ~~~~~~~~~~~~~~
@@ -196,18 +202,42 @@ The CSR fixed-shape sparse-dense paths are row-owned:
 These kernels use ``CPU_THREADS`` rather than the SpGEMM-specific controls.
 Because rows are disjoint, the output is race-free without atomics.
 
+In automatic mode the CPU scheduler estimates work from stored entries,
+output rows, RHS width and batch size. On a Mac with performance and
+efficiency cores, it increases parallelism beyond the performance-core count
+as work per partition grows. macOS dispatch supplies reusable workers.
+Workers find compressed row boundaries by binary search on the existing row
+pointers, including the cost of writing empty rows. On larger inputs a worker
+that finishes early can claim another group of whole rows. Storage-aligned
+CSC transpose products use the same partitioning over columns.
+A long CSR matvec partition checks its column indices in a contiguous pass
+so valid gathers can run without a bounds branch on every multiply.
+A single long row stays on one worker to preserve its accumulation order.
+For background on balancing compressed row boundaries and stored entries,
+see `Merrill and Garland's merge-based SpMV paper <https://mgarland.org/papers/2016/spmv/>`_.
+
 COO and CSC dense products
 ~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-COO and CSC non-batched forward dense products scatter into shared dense
-output rows.  Naively parallelizing those loops would let multiple input
-nonzeros update the same dense element.  As of v0.0.4b1, those non-batched
-forward products remain measured serial fallbacks.
+COO can divide ordered coordinates into disjoint output row ranges.
+For a COO column vector times a scalar, verifying unique rows lets the kernel
+write the scaled values directly. With eight right-hand sides, each worker
+reuses the same eight values and accumulates duplicates in order. Unordered
+triplets use serial accumulation within each output. Nearby CSC columns can
+contribute to nearby output rows. The CPU kernel can inspect blocks of
+columns, record their exact row extents and assign output rows to workers.
+For wide CSC inputs with many short or empty columns, workers can pack
+entries into bounded row buckets and consume them in their original column
+order. Irregular cases can run serially. All these paths retain each row's
+accumulation order, including for duplicate entries.
 
-Batched COO/CSC dense products are different: each batch output slab is
-disjoint.  The accepted CPU path partitions complete batch ranges across
-``CPU_THREADS`` workers, so each worker owns the full output slab for its
-assigned batch.
+Batched COO and CSC dense products can distribute independent batches across
+workers. Each worker accumulates all the rows in its assigned batches. For
+batches of vectors or two-column operands against wide CSC matrices, workers
+can decode the column numbers once and reuse them across batches. This avoids
+repeated scans of long runs of empty columns. For a large serial two-column
+batch, the kernel can validate the stored row indices once for all batch
+members and reuse both dense values for every entry in a source column.
 
 CSC storage-aligned and transpose products
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -386,7 +416,8 @@ intentionally serial or guarded as of v0.0.4b1:
 * natural-order LU numeric factorization with partial pivoting,
 * production single-RHS triangular solves,
 * production analyzed triangular solves and level scheduling,
-* non-batched COO/CSC forward dense products,
+* unordered COO and irregular CSC scatter products when row partitioning
+  offers insufficient work,
 * small trace/dot/vdot inputs below the tree-reduction threshold,
 * iterative/spectral recurrence helpers where fixed-worker parallelism was
   measured and rejected,

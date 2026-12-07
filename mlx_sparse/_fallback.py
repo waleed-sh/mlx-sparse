@@ -21,19 +21,33 @@ from mlx_sparse._host import to_mx, to_numpy
 from mlx_sparse._typing import Shape2D
 
 
+def _entries_in_range(row_np, col_np, shape):
+    """The entries addressing a position inside the declared shape.
+
+    Same predicate as the kernels use, so that a build without the extension
+    answers the same thing as a build with it.
+    """
+    return (row_np >= 0) & (row_np < shape[0]) & (col_np >= 0) & (col_np < shape[1])
+
+
 def coo_to_csr(data: mx.array, row: mx.array, col: mx.array, shape: Shape2D):
     data_np = to_numpy(data)
     row_np = to_numpy(row)
     col_np = to_numpy(col)
 
-    order = np.lexsort((np.arange(row_np.size), col_np, row_np))
-    sorted_row = row_np[order]
-    sorted_col = col_np[order]
-    sorted_data = data_np[order]
+    keep = _entries_in_range(row_np, col_np, shape)
+    # Out-of-range entries sort past the ones that stay and carry a zero, which
+    # leaves them in the slots the pointer array never reaches.
+    order = np.lexsort((np.arange(row_np.size), col_np, row_np, ~keep))
+    sorted_row = np.where(keep, row_np, 0)[order]
+    sorted_col = np.where(keep, col_np, 0)[order]
+    sorted_data = np.where(keep, data_np, 0)[order]
 
     indptr = np.zeros(shape[0] + 1, dtype=row_np.dtype)
-    if sorted_row.size:
-        counts = np.bincount(sorted_row.astype(np.int64), minlength=shape[0])
+    if keep.any():
+        counts = np.bincount(
+            sorted_row[keep[order]].astype(np.int64), minlength=shape[0]
+        )
         indptr[1:] = np.cumsum(counts, dtype=indptr.dtype)
 
     return (
@@ -48,14 +62,17 @@ def coo_to_csc(data: mx.array, row: mx.array, col: mx.array, shape: Shape2D):
     row_np = to_numpy(row)
     col_np = to_numpy(col)
 
-    order = np.lexsort((np.arange(col_np.size), row_np, col_np))
-    sorted_col = col_np[order]
-    sorted_row = row_np[order]
-    sorted_data = data_np[order]
+    keep = _entries_in_range(row_np, col_np, shape)
+    order = np.lexsort((np.arange(col_np.size), row_np, col_np, ~keep))
+    sorted_col = np.where(keep, col_np, 0)[order]
+    sorted_row = np.where(keep, row_np, 0)[order]
+    sorted_data = np.where(keep, data_np, 0)[order]
 
     indptr = np.zeros(shape[1] + 1, dtype=col_np.dtype)
-    if sorted_col.size:
-        counts = np.bincount(sorted_col.astype(np.int64), minlength=shape[1])
+    if keep.any():
+        counts = np.bincount(
+            sorted_col[keep[order]].astype(np.int64), minlength=shape[1]
+        )
         indptr[1:] = np.cumsum(counts, dtype=indptr.dtype)
 
     return (
@@ -78,7 +95,8 @@ def csr_todense(
     for row in range(shape[0]):
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
-        np.add.at(dense[row], indices_np[start:end], data_np[start:end])
+        keep = _in_range(indices_np[start:end], shape[1])
+        np.add.at(dense[row], indices_np[start:end][keep], data_np[start:end][keep])
     return to_mx(dense, dtype=data.dtype)
 
 
@@ -95,7 +113,8 @@ def csc_todense(
     for col in range(shape[1]):
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
-        np.add.at(dense[:, col], indices_np[start:end], data_np[start:end])
+        keep = _in_range(indices_np[start:end], shape[0])
+        np.add.at(dense[:, col], indices_np[start:end][keep], data_np[start:end][keep])
     return to_mx(dense, dtype=data.dtype)
 
 
@@ -109,7 +128,8 @@ def coo_todense(
     row_np = to_numpy(row)
     col_np = to_numpy(col)
     dense = np.zeros(shape, dtype=data_np.dtype)
-    np.add.at(dense, (row_np, col_np), data_np)
+    keep = _entries_in_range(row_np, col_np, shape)
+    np.add.at(dense, (row_np[keep], col_np[keep]), data_np[keep])
     return to_mx(dense, dtype=data.dtype)
 
 
@@ -125,15 +145,17 @@ def csr_row_sums(
     indptr: mx.array,
     shape: Shape2D,
 ) -> mx.array:
-    del indices
     data_np = to_numpy(data)
+    indices_np = to_numpy(indices)
     indptr_np = to_numpy(indptr)
     accum_dtype = _reduction_accum_dtype(data, data_np)
     out = np.zeros(shape[0], dtype=accum_dtype)
     for row in range(shape[0]):
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
-        out[row] = data_np[start:end].sum(dtype=accum_dtype)
+        out[row] = data_np[start:end][_in_range(indices_np[start:end], shape[1])].sum(
+            dtype=accum_dtype
+        )
     return to_mx(out, dtype=data.dtype)
 
 
@@ -151,7 +173,9 @@ def csr_col_sums(
     for row in range(shape[0]):
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
-        np.add.at(out, indices_np[start:end], data_np[start:end])
+        cols = indices_np[start:end]
+        keep = _in_range(cols, shape[1])
+        np.add.at(out, cols[keep], data_np[start:end][keep])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -161,14 +185,14 @@ def csr_row_norms(
     indptr: mx.array,
     shape: Shape2D,
 ) -> mx.array:
-    del indices
     data_np = to_numpy(data)
+    indices_np = to_numpy(indices)
     indptr_np = to_numpy(indptr)
     out = np.zeros(shape[0], dtype=np.float32)
     for row in range(shape[0]):
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
-        values = data_np[start:end]
+        values = data_np[start:end][_in_range(indices_np[start:end], shape[1])]
         out[row] = np.sqrt(np.sum(np.abs(values) ** 2, dtype=np.float64))
     return to_mx(out, dtype=mx.float32)
 
@@ -215,18 +239,32 @@ def csr_trace(
     return to_mx(total, dtype=data.dtype)
 
 
+def _in_range(index_np, bound: int):
+    """An index outside the declared shape contributes nothing.
+
+    The kernels drop such an entry rather than write outside their buffers, so
+    the extension-less path has to drop it too or the two disagree.
+    """
+    return (index_np >= 0) & (index_np < bound)
+
+
+def _coo_entry_in_range(row_np, col_np, shape: Shape2D):
+    return _in_range(row_np, shape[0]) & _in_range(col_np, shape[1])
+
+
 def coo_row_sums(
     data: mx.array,
     row: mx.array,
     col: mx.array,
     shape: Shape2D,
 ) -> mx.array:
-    del col
     data_np = to_numpy(data)
     row_np = to_numpy(row)
+    col_np = to_numpy(col)
+    keep = _coo_entry_in_range(row_np, col_np, shape)
     accum_dtype = _reduction_accum_dtype(data, data_np)
     out = np.zeros(shape[0], dtype=accum_dtype)
-    np.add.at(out, row_np, data_np)
+    np.add.at(out, row_np[keep], data_np[keep])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -236,12 +274,13 @@ def coo_col_sums(
     col: mx.array,
     shape: Shape2D,
 ) -> mx.array:
-    del row
     data_np = to_numpy(data)
+    row_np = to_numpy(row)
     col_np = to_numpy(col)
+    keep = _coo_entry_in_range(row_np, col_np, shape)
     accum_dtype = _reduction_accum_dtype(data, data_np)
     out = np.zeros(shape[1], dtype=accum_dtype)
-    np.add.at(out, col_np, data_np)
+    np.add.at(out, col_np[keep], data_np[keep])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -262,8 +301,10 @@ def coo_row_norms(
     data_np = to_numpy(data)
     row_np = to_numpy(row)
     col_np = to_numpy(col)
+    keep = _coo_entry_in_range(row_np, col_np, shape)
     out = np.zeros(shape[0], dtype=np.float32)
-    for (r, _), value in _coo_coordinate_accumulator(data_np, row_np, col_np).items():
+    accumulator = _coo_coordinate_accumulator(data_np[keep], row_np[keep], col_np[keep])
+    for (r, _), value in accumulator.items():
         out[r] += np.abs(value) ** 2
     return to_mx(np.sqrt(out).astype(np.float32, copy=False), dtype=mx.float32)
 
@@ -277,8 +318,10 @@ def coo_col_norms(
     data_np = to_numpy(data)
     row_np = to_numpy(row)
     col_np = to_numpy(col)
+    keep = _coo_entry_in_range(row_np, col_np, shape)
     out = np.zeros(shape[1], dtype=np.float32)
-    for (_, c), value in _coo_coordinate_accumulator(data_np, row_np, col_np).items():
+    accumulator = _coo_coordinate_accumulator(data_np[keep], row_np[keep], col_np[keep])
+    for (_, c), value in accumulator.items():
         out[c] += np.abs(value) ** 2
     return to_mx(np.sqrt(out).astype(np.float32, copy=False), dtype=mx.float32)
 
@@ -295,7 +338,7 @@ def coo_diagonal(
     diag_size = min(shape)
     accum_dtype = _reduction_accum_dtype(data, data_np)
     out = np.zeros(diag_size, dtype=accum_dtype)
-    mask = (row_np == col_np) & (row_np < diag_size)
+    mask = (row_np == col_np) & _in_range(row_np, diag_size)
     np.add.at(out, row_np[mask], data_np[mask])
     return to_mx(out, dtype=data.dtype)
 
@@ -311,7 +354,7 @@ def coo_trace(
     col_np = to_numpy(col)
     diag_size = min(shape)
     accum_dtype = _reduction_accum_dtype(data, data_np)
-    mask = (row_np == col_np) & (row_np < diag_size)
+    mask = (row_np == col_np) & _in_range(row_np, diag_size)
     total = np.asarray(data_np[mask].sum(dtype=accum_dtype), dtype=accum_dtype)
     return to_mx(total, dtype=data.dtype)
 
@@ -322,15 +365,17 @@ def csc_col_sums(
     indptr: mx.array,
     shape: Shape2D,
 ) -> mx.array:
-    del indices
     data_np = to_numpy(data)
+    indices_np = to_numpy(indices)
     indptr_np = to_numpy(indptr)
     accum_dtype = _reduction_accum_dtype(data, data_np)
     out = np.zeros(shape[1], dtype=accum_dtype)
     for col in range(shape[1]):
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
-        out[col] = data_np[start:end].sum(dtype=accum_dtype)
+        out[col] = data_np[start:end][_in_range(indices_np[start:end], shape[0])].sum(
+            dtype=accum_dtype
+        )
     return to_mx(out, dtype=data.dtype)
 
 
@@ -348,7 +393,9 @@ def csc_row_sums(
     for col in range(shape[1]):
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
-        np.add.at(out, indices_np[start:end], data_np[start:end])
+        rows = indices_np[start:end]
+        keep = _in_range(rows, shape[0])
+        np.add.at(out, rows[keep], data_np[start:end][keep])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -365,6 +412,8 @@ def csc_col_norms(
     for col in range(shape[1]):
         accum = {}
         for p in range(int(indptr_np[col]), int(indptr_np[col + 1])):
+            if not _in_range(indices_np[p], shape[0]):
+                continue
             row = int(indices_np[p])
             accum[row] = accum.get(row, 0) + data_np[p]
         out[col] = np.sqrt(sum(np.abs(value) ** 2 for value in accum.values()))
@@ -383,6 +432,8 @@ def csc_row_norms(
     accum = {}
     for col in range(shape[1]):
         for p in range(int(indptr_np[col]), int(indptr_np[col + 1])):
+            if not _in_range(indices_np[p], shape[0]):
+                continue
             key = (int(indices_np[p]), col)
             accum[key] = accum.get(key, 0) + data_np[p]
     out = np.zeros(shape[0], dtype=np.float32)
@@ -433,6 +484,21 @@ def csc_trace(
     return to_mx(total, dtype=data.dtype)
 
 
+def batched_dense_product(dense: mx.array, rhs: mx.array, *, vectors: bool) -> mx.array:
+    if (
+        dense.dtype == mx.float32
+        and mx.default_device() == mx.gpu
+        and mx.metal.is_nax_available()
+    ):
+        # A separate GEMV for each vector or RHS column keeps full input precision.
+        columns = rhs if vectors else mx.swapaxes(rhs, -1, -2)
+        result = mx.squeeze(mx.matmul(dense, columns[..., None]), axis=-1)
+        return result if vectors else mx.swapaxes(result, -1, -2)
+    if vectors:
+        return rhs @ mx.transpose(dense)
+    return mx.matmul(dense, rhs)
+
+
 def csr_matvec(
     data: mx.array,
     indices: mx.array,
@@ -448,7 +514,8 @@ def csr_matvec(
     for row in range(shape[0]):
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
-        out[row] = np.dot(data_np[start:end], x_np[indices_np[start:end]])
+        keep = _in_range(indices_np[start:end], shape[1])
+        out[row] = np.dot(data_np[start:end][keep], x_np[indices_np[start:end][keep]])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -467,7 +534,10 @@ def csc_matvec(
     for col in range(shape[1]):
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
-        np.add.at(out, indices_np[start:end], data_np[start:end] * x_np[col])
+        keep = _in_range(indices_np[start:end], shape[0])
+        np.add.at(
+            out, indices_np[start:end][keep], data_np[start:end][keep] * x_np[col]
+        )
     return to_mx(out, dtype=data.dtype)
 
 
@@ -483,7 +553,8 @@ def coo_matvec(
     col_np = to_numpy(col)
     x_np = to_numpy(x)
     out = np.zeros(shape[0], dtype=np.result_type(data_np.dtype, x_np.dtype))
-    np.add.at(out, row_np, data_np * x_np[col_np])
+    keep = _entries_in_range(row_np, col_np, shape)
+    np.add.at(out, row_np[keep], data_np[keep] * x_np[col_np[keep]])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -502,7 +573,10 @@ def csr_matvec_transpose(
     for row in range(shape[0]):
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
-        np.add.at(out, indices_np[start:end], data_np[start:end] * x_np[row])
+        keep = _in_range(indices_np[start:end], shape[1])
+        np.add.at(
+            out, indices_np[start:end][keep], data_np[start:end][keep] * x_np[row]
+        )
     return to_mx(out, dtype=data.dtype)
 
 
@@ -521,7 +595,8 @@ def csc_matvec_transpose(
     for col in range(shape[1]):
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
-        out[col] = np.dot(data_np[start:end], x_np[indices_np[start:end]])
+        keep = _in_range(indices_np[start:end], shape[0])
+        out[col] = np.dot(data_np[start:end][keep], x_np[indices_np[start:end][keep]])
     return to_mx(out, dtype=data.dtype)
 
 
@@ -544,6 +619,8 @@ def csr_matmul(
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
         for p in range(start, end):
+            if not _in_range(indices_np[p], shape[1]):
+                continue
             out[row] += data_np[p] * rhs_np[indices_np[p]]
     return to_mx(out, dtype=data.dtype)
 
@@ -567,6 +644,8 @@ def csc_matmul(
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
         for p in range(start, end):
+            if not _in_range(indices_np[p], shape[0]):
+                continue
             out[indices_np[p]] += data_np[p] * rhs_np[col]
     return to_mx(out, dtype=data.dtype)
 
@@ -586,7 +665,10 @@ def coo_matmul(
         (shape[0], rhs_np.shape[1]),
         dtype=np.result_type(data_np.dtype, rhs_np.dtype),
     )
+    keep = _entries_in_range(row_np, col_np, shape)
     for p, (r, c) in enumerate(zip(row_np, col_np, strict=True)):
+        if not keep[p]:
+            continue
         out[r] += data_np[p] * rhs_np[c]
     return to_mx(out, dtype=data.dtype)
 
@@ -619,11 +701,15 @@ def csr_matmat(lhs, rhs):
         accum = {}
         for lhs_pos in range(int(lhs_indptr[row]), int(lhs_indptr[row + 1])):
             rhs_row = int(lhs_indices[lhs_pos])
+            if not _in_range(rhs_row, rhs.shape[0]):
+                continue
             lhs_value = lhs_data[lhs_pos]
             for rhs_pos in range(
                 int(rhs_indptr[rhs_row]), int(rhs_indptr[rhs_row + 1])
             ):
                 col = int(rhs_indices[rhs_pos])
+                if not _in_range(col, rhs.shape[1]):
+                    continue
                 accum[col] = accum.get(col, 0) + lhs_value * rhs_data[rhs_pos]
 
         for col in sorted(accum):
@@ -674,10 +760,14 @@ def coo_matmat(lhs, rhs):
 
     rhs_by_row = [[] for _ in range(rhs.shape[0])]
     for pos, row in enumerate(rhs_row):
+        if not _coo_entry_in_range(row, rhs_col[pos], rhs.shape):
+            continue
         rhs_by_row[int(row)].append(pos)
 
     lhs_by_row = [[] for _ in range(lhs.shape[0])]
     for pos, row in enumerate(lhs_row):
+        if not _coo_entry_in_range(row, lhs_col[pos], lhs.shape):
+            continue
         lhs_by_row[int(row)].append(pos)
 
     index_dtype = np.promote_types(lhs_row.dtype, rhs_row.dtype)
@@ -744,11 +834,15 @@ def csc_matmat(lhs, rhs):
         accum = {}
         for rhs_pos in range(int(rhs_indptr[col]), int(rhs_indptr[col + 1])):
             lhs_col = int(rhs_indices[rhs_pos])
+            if not _in_range(lhs_col, lhs.shape[1]):
+                continue
             rhs_value = rhs_data[rhs_pos]
             for lhs_pos in range(
                 int(lhs_indptr[lhs_col]), int(lhs_indptr[lhs_col + 1])
             ):
                 row = int(lhs_indices[lhs_pos])
+                if not _in_range(row, lhs.shape[0]):
+                    continue
                 accum[row] = accum.get(row, 0) + lhs_data[lhs_pos] * rhs_value
 
         for row in sorted(accum):
@@ -792,6 +886,8 @@ def csr_matmul_transpose(
         start = int(indptr_np[row])
         end = int(indptr_np[row + 1])
         for p in range(start, end):
+            if not _in_range(indices_np[p], shape[1]):
+                continue
             out[indices_np[p]] += data_np[p] * rhs_np[row]
     return to_mx(out, dtype=data.dtype)
 
@@ -815,6 +911,8 @@ def csc_matmul_transpose(
         start = int(indptr_np[col])
         end = int(indptr_np[col + 1])
         for p in range(start, end):
+            if not _in_range(indices_np[p], shape[0]):
+                continue
             out[col] += data_np[p] * rhs_np[indices_np[p]]
     return to_mx(out, dtype=data.dtype)
 
@@ -829,7 +927,7 @@ def csr_transpose(
     indices_np = to_numpy(indices)
     indptr_np = to_numpy(indptr)
 
-    row = np.empty(data_np.shape[0], dtype=indices_np.dtype)
+    row = np.full(data_np.shape[0], -1, dtype=indices_np.dtype)
     for r in range(shape[0]):
         row[indptr_np[r] : indptr_np[r + 1]] = r
 
@@ -851,7 +949,7 @@ def csr_to_csc(
     indices_np = to_numpy(indices)
     indptr_np = to_numpy(indptr)
 
-    row = np.empty(data_np.shape[0], dtype=indices_np.dtype)
+    row = np.full(data_np.shape[0], -1, dtype=indices_np.dtype)
     for r in range(shape[0]):
         row[indptr_np[r] : indptr_np[r + 1]] = r
 
@@ -873,7 +971,7 @@ def csc_to_csr(
     indices_np = to_numpy(indices)
     indptr_np = to_numpy(indptr)
 
-    col = np.empty(data_np.shape[0], dtype=indices_np.dtype)
+    col = np.full(data_np.shape[0], -1, dtype=indices_np.dtype)
     for c in range(shape[1]):
         col[indptr_np[c] : indptr_np[c + 1]] = c
 

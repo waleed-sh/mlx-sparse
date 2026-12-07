@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -73,6 +75,23 @@ def restore_runtime_state():
             os.environ.pop(name, None)
         else:
             os.environ[name] = value
+
+
+def test_fresh_import_defaults_to_adaptive_cpu_threads():
+    env = dict(os.environ, OMP_NUM_THREADS="3")
+    env.pop("MLX_SPARSE_CPU_THREADS", None)
+    env.pop("MLX_SPARSE_N_THREADS", None)
+    source = """
+import os
+import mlx_sparse as ms
+
+assert ms.config.CPU_THREADS == "auto"
+assert ms.config.value_source("CPU_THREADS").value == "default"
+assert os.environ["MLX_SPARSE_CPU_THREADS"] == "auto"
+assert ms.runtime.resolve_n_threads() == (3, "OMP_NUM_THREADS")
+assert ms.runtime.N_THREADS == 3
+"""
+    subprocess.run([sys.executable, "-c", source], env=env, check=True)
 
 
 def test_runtime_public_exports_and_option_roles():

@@ -71,26 +71,34 @@ template <typename T> double norm_square(T value) {
 }
 
 template <typename T, typename I>
-void csr_row_norms_cpu_impl(const mx::array &data, const mx::array &indptr,
-                            mx::array &out, int n_rows, mx::Stream stream) {
+void csr_row_norms_cpu_impl(const mx::array &data, const mx::array &indices,
+                            const mx::array &indptr, mx::array &out, int n_rows,
+                            int n_cols, mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
+  encoder.set_input_array(indices);
   encoder.set_input_array(indptr);
   encoder.set_output_array(out);
 
   encoder.dispatch([data = mx::array::unsafe_weak_copy(data),
+                    indices = mx::array::unsafe_weak_copy(indices),
                     indptr = mx::array::unsafe_weak_copy(indptr),
-                    out = mx::array::unsafe_weak_copy(out), n_rows]() mutable {
+                    out = mx::array::unsafe_weak_copy(out), n_rows,
+                    n_cols]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indptr_ptr = indptr.data<I>();
+    const auto *indices_ptr = indices.data<I>();
     auto *out_ptr = out.data<float>();
 
     auto compute_rows = [&](CpuRange range) {
       for (int row = range.begin; row < range.end; ++row) {
         double acc = 0.0;
         for (I p = indptr_ptr[row]; p < indptr_ptr[row + 1]; ++p) {
+          if (!sparse_index_in_range(indices_ptr[p], n_cols)) {
+            continue;
+          }
           acc += norm_square<T>(data_ptr[p]);
         }
         out_ptr[row] = static_cast<float>(std::sqrt(acc));
@@ -137,16 +145,17 @@ void validate_csr_reduction_inputs(const mx::array &data,
 void CSRRowNorms::eval_cpu(const std::vector<mx::array> &inputs,
                            std::vector<mx::array> &outputs) {
   auto &data = inputs[0];
-  auto &indptr = inputs[1];
+  auto &indices = inputs[1];
+  auto &indptr = inputs[2];
 
 #define DISPATCH_CSR_ROW_NORMS(DTYPE, TYPE)                                    \
   if (data.dtype() == DTYPE) {                                                 \
     if (indptr.dtype() == mx::int32) {                                         \
-      csr_row_norms_cpu_impl<TYPE, int32_t>(data, indptr, outputs[0], n_rows_, \
-                                            stream());                         \
+      csr_row_norms_cpu_impl<TYPE, int32_t>(data, indices, indptr, outputs[0], \
+                                            n_rows_, n_cols_, stream());       \
     } else {                                                                   \
-      csr_row_norms_cpu_impl<TYPE, int64_t>(data, indptr, outputs[0], n_rows_, \
-                                            stream());                         \
+      csr_row_norms_cpu_impl<TYPE, int64_t>(data, indices, indptr, outputs[0], \
+                                            n_rows_, n_cols_, stream());       \
     }                                                                          \
     return;                                                                    \
   }
@@ -164,7 +173,8 @@ void CSRRowNorms::eval_cpu(const std::vector<mx::array> &inputs,
 void CSRRowNorms::eval_gpu(const std::vector<mx::array> &inputs,
                            std::vector<mx::array> &outputs) {
   auto &data = inputs[0];
-  auto &indptr = inputs[1];
+  auto &indices = inputs[1];
+  auto &indptr = inputs[2];
   auto &out = outputs[0];
 
   out.set_data(mx::allocator::malloc(out.nbytes()));
@@ -186,6 +196,8 @@ void CSRRowNorms::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_input_array(indptr, 1);
   encoder.set_output_array(out, 2);
   encoder.set_bytes(n_rows_, 3);
+  encoder.set_input_array(indices, 4);
+  encoder.set_bytes(n_cols_, 5);
 
   if (use_vector_kernel) {
     const auto threadgroups = static_cast<size_t>(n_rows_);
@@ -217,9 +229,10 @@ mx::array csr_row_norms(const mx::array &data, const mx::array &indices,
   auto data_contig = mx::contiguous(data, false, stream);
   auto indptr_contig = mx::contiguous(indptr, false, stream);
 
-  return mx::array(mx::Shape{n_rows}, mx::float32,
-                   std::make_shared<CSRRowNorms>(stream, n_rows, n_cols),
-                   {data_contig, indptr_contig});
+  return mx::array(
+      mx::Shape{n_rows}, mx::float32,
+      std::make_shared<CSRRowNorms>(stream, n_rows, n_cols),
+      {data_contig, mx::contiguous(indices, false, stream), indptr_contig});
 }
 
 } // namespace mlx_sparse

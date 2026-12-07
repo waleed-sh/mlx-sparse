@@ -82,3 +82,17 @@ template <typename T> inline T sparse_add_storage(T lhs, T rhs) {
   typedef typename sparse_accumulator<T>::type acc_t;
   return sparse_accumulator<T>::cast(acc_t(lhs) + acc_t(rhs));
 }
+
+// Bounds are nonnegative shape dimensions. Preserve the full index width.
+template <typename I> inline bool sparse_index_in_range(I i, int n) {
+  if constexpr (sizeof(I) == sizeof(long)) {
+    return ulong(i) < ulong(n);
+  } else {
+    return uint(i) < uint(n);
+  }
+}
+
+template <typename I>
+inline bool coo_entry_in_range(I r, I c, int n_rows, int n_cols) {
+  return sparse_index_in_range(r, n_rows) && sparse_index_in_range(c, n_cols);
+}

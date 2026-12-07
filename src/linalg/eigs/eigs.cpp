@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "linalg/arnoldi/arnoldi.h"
+#include "linalg/common/basis_matmul.h"
 #include "linalg/common/common.h"
 #include "mlx/linalg.h"
 #include "mlx/ops.h"
@@ -77,9 +78,9 @@ csr_eigs_impl(const mx::array &data, const mx::array &indices,
   }
   auto y = mx::take(small_vectors, selected, 1, stream);
   auto q = mx::slice(basis, {0, 0}, {n_rows, used}, stream);
-  // Two real GEMMs avoid a complex copy of the entire Arnoldi basis.
-  auto real = mx::matmul(q, mx::real(y, stream), stream);
-  auto imag = mx::matmul(q, mx::imag(y, stream), stream);
+  // Two real products avoid a complex copy of the entire Arnoldi basis.
+  auto real = basis_matmul(q, mx::real(y, stream), stream);
+  auto imag = basis_matmul(q, mx::imag(y, stream), stream);
   auto vectors = mx::add(
       real, mx::multiply(imag, mx::array(mx::complex64_t(0, 1)), stream),
       stream);

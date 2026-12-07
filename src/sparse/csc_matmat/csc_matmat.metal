@@ -30,10 +30,10 @@ inline bool csc_matmat_first_candidate(device const LhsI *lhs_indices,
                                        RhsI rhs_pos, LhsI lhs_pos, LhsI row,
                                        int lhs_n_cols) {
   for (RhsI prev_rhs = rhs_indptr[col]; prev_rhs <= rhs_pos; ++prev_rhs) {
-    const int prev_lhs_col = static_cast<int>(rhs_indices[prev_rhs]);
-    if (prev_lhs_col < 0 || prev_lhs_col >= lhs_n_cols) {
+    if (!sparse_index_in_range(rhs_indices[prev_rhs], lhs_n_cols)) {
       continue;
     }
+    const int prev_lhs_col = static_cast<int>(rhs_indices[prev_rhs]);
     const LhsI prev_end =
         prev_rhs == rhs_pos ? lhs_pos : lhs_indptr[prev_lhs_col + 1];
     for (LhsI prev_lhs = lhs_indptr[prev_lhs_col]; prev_lhs < prev_end;
@@ -64,10 +64,10 @@ csc_matmat_symbolic_kernel(device const LhsI *lhs_indices [[buffer(0)]],
   OutI count = OutI(0);
   for (RhsI rhs_pos = rhs_indptr[col]; rhs_pos < rhs_indptr[col + 1];
        ++rhs_pos) {
-    const int lhs_col = static_cast<int>(rhs_indices[rhs_pos]);
-    if (lhs_col < 0 || lhs_col >= lhs_n_cols) {
+    if (!sparse_index_in_range(rhs_indices[rhs_pos], lhs_n_cols)) {
       continue;
     }
+    const int lhs_col = static_cast<int>(rhs_indices[rhs_pos]);
     for (LhsI lhs_pos = lhs_indptr[lhs_col]; lhs_pos < lhs_indptr[lhs_col + 1];
          ++lhs_pos) {
       const LhsI row = lhs_indices[lhs_pos];
@@ -106,10 +106,10 @@ csc_matmat_numeric_kernel(device const T *lhs_data [[buffer(0)]],
   typedef typename sparse_accumulator<T>::type acc_t;
   for (RhsI rhs_pos = rhs_indptr[col]; rhs_pos < rhs_indptr[col + 1];
        ++rhs_pos) {
-    const int lhs_col = static_cast<int>(rhs_indices[rhs_pos]);
-    if (lhs_col < 0 || lhs_col >= lhs_n_cols) {
+    if (!sparse_index_in_range(rhs_indices[rhs_pos], lhs_n_cols)) {
       continue;
     }
+    const int lhs_col = static_cast<int>(rhs_indices[rhs_pos]);
     for (LhsI lhs_pos = lhs_indptr[lhs_col]; lhs_pos < lhs_indptr[lhs_col + 1];
          ++lhs_pos) {
       const LhsI row = lhs_indices[lhs_pos];
@@ -125,17 +125,18 @@ csc_matmat_numeric_kernel(device const T *lhs_data [[buffer(0)]],
       OutI rank = OutI(0);
       for (RhsI rank_rhs = rhs_indptr[col]; rank_rhs < rhs_indptr[col + 1];
            ++rank_rhs) {
-        const int rank_lhs_col = static_cast<int>(rhs_indices[rank_rhs]);
-        if (rank_lhs_col < 0 || rank_lhs_col >= lhs_n_cols) {
+        if (!sparse_index_in_range(rhs_indices[rank_rhs], lhs_n_cols)) {
           continue;
         }
+        const int rank_lhs_col = static_cast<int>(rhs_indices[rank_rhs]);
         for (LhsI rank_lhs = lhs_indptr[rank_lhs_col];
              rank_lhs < lhs_indptr[rank_lhs_col + 1]; ++rank_lhs) {
           const LhsI rank_row = lhs_indices[rank_lhs];
-          if (rank_row < row && csc_matmat_first_candidate<LhsI, RhsI>(
-                                    lhs_indices, lhs_indptr, rhs_indices,
-                                    rhs_indptr, static_cast<int>(col), rank_rhs,
-                                    rank_lhs, rank_row, lhs_n_cols)) {
+          if (sparse_index_in_range(rank_row, lhs_n_rows) && rank_row < row &&
+              csc_matmat_first_candidate<LhsI, RhsI>(
+                  lhs_indices, lhs_indptr, rhs_indices, rhs_indptr,
+                  static_cast<int>(col), rank_rhs, rank_lhs, rank_row,
+                  lhs_n_cols)) {
             rank += OutI(1);
           }
         }
@@ -144,10 +145,10 @@ csc_matmat_numeric_kernel(device const T *lhs_data [[buffer(0)]],
       acc_t acc = sparse_accumulator<T>::zero();
       for (RhsI sum_rhs = rhs_indptr[col]; sum_rhs < rhs_indptr[col + 1];
            ++sum_rhs) {
-        const int sum_lhs_col = static_cast<int>(rhs_indices[sum_rhs]);
-        if (sum_lhs_col < 0 || sum_lhs_col >= lhs_n_cols) {
+        if (!sparse_index_in_range(rhs_indices[sum_rhs], lhs_n_cols)) {
           continue;
         }
+        const int sum_lhs_col = static_cast<int>(rhs_indices[sum_rhs]);
         const T rhs_value = rhs_data[sum_rhs];
         for (LhsI sum_lhs = lhs_indptr[sum_lhs_col];
              sum_lhs < lhs_indptr[sum_lhs_col + 1]; ++sum_lhs) {

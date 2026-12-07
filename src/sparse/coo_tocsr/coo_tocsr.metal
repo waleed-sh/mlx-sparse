@@ -15,37 +15,53 @@
 #include "common/metal_common.h"
 
 template <typename T, typename I>
-[[kernel]] void coo_tocsr_rank_kernel(device const T *data [[buffer(0)]],
-                                      device const I *row [[buffer(1)]],
-                                      device const I *col [[buffer(2)]],
-                                      device T *out_data [[buffer(3)]],
-                                      device I *out_indices [[buffer(4)]],
-                                      constant int &nnz [[buffer(5)]],
-                                      uint tid [[thread_position_in_grid]]) {
+[[kernel]] void coo_tocsr_rank_kernel(
+    device const T *data [[buffer(0)]], device const I *row [[buffer(1)]],
+    device const I *col [[buffer(2)]], device T *out_data [[buffer(3)]],
+    device I *out_indices [[buffer(4)]], constant int &nnz [[buffer(5)]],
+    constant int &n_rows [[buffer(6)]], constant int &n_cols [[buffer(7)]],
+    uint tid [[thread_position_in_grid]]) {
   if (tid >= static_cast<uint>(nnz)) {
+    return;
+  }
+
+  const I major = row[tid];
+  const I minor = col[tid];
+  if (!coo_entry_in_range(row[tid], col[tid], n_rows, n_cols)) {
+    int tail = 0;
+    for (int j = 0; j < nnz; ++j) {
+      const bool valid = coo_entry_in_range(row[j], col[j], n_rows, n_cols);
+      tail += valid || j < static_cast<int>(tid);
+    }
+    out_data[tail] = T(0);
+    out_indices[tail] = I(0);
     return;
   }
 
   int rank = 0;
   for (int j = 0; j < nnz; ++j) {
-    const bool less = row[j] < row[tid] ||
-                      (row[j] == row[tid] &&
-                       (col[j] < col[tid] ||
-                        (col[j] == col[tid] && j < static_cast<int>(tid))));
-    if (less) {
-      rank += 1;
-    }
+    const I other_major = row[j];
+    const I other_minor = col[j];
+    // An earlier major coordinate is already below the major dimension.
+    const bool earlier_major = sparse_index_in_range(other_major, int(major)) &&
+                               sparse_index_in_range(other_minor, n_cols);
+    const bool same_major =
+        other_major == major &&
+        (sparse_index_in_range(other_minor, int(minor)) ||
+         (other_minor == minor && j < static_cast<int>(tid)));
+    rank += earlier_major || same_major;
   }
-
   out_data[rank] = data[tid];
-  out_indices[rank] = col[tid];
+  out_indices[rank] = minor;
 }
 
 template <typename I>
 [[kernel]] void coo_tocsr_indptr_kernel(device const I *row [[buffer(0)]],
-                                        device I *out_indptr [[buffer(1)]],
-                                        constant int &nnz [[buffer(2)]],
-                                        constant int &n_rows [[buffer(3)]],
+                                        device const I *col [[buffer(1)]],
+                                        device I *out_indptr [[buffer(2)]],
+                                        constant int &nnz [[buffer(3)]],
+                                        constant int &n_rows [[buffer(4)]],
+                                        constant int &n_cols [[buffer(5)]],
                                         uint tid [[thread_position_in_grid]]) {
   if (tid != 0) {
     return;
@@ -55,6 +71,9 @@ template <typename I>
     out_indptr[r] = I(0);
   }
   for (int p = 0; p < nnz; ++p) {
+    if (!coo_entry_in_range(row[p], col[p], n_rows, n_cols)) {
+      continue;
+    }
     out_indptr[static_cast<int>(row[p]) + 1] += I(1);
   }
   for (int r = 0; r < n_rows; ++r) {
@@ -69,14 +88,18 @@ template <typename T, typename I>
     device const I *out_indices [[buffer(3)]],
     device const I *out_indptr [[buffer(4)]], device T *out [[buffer(5)]],
     constant int &nnz [[buffer(6)]], constant int &n_rows [[buffer(7)]],
-    uint tid [[thread_position_in_grid]]) {
+    constant int &n_cols [[buffer(8)]], uint tid [[thread_position_in_grid]]) {
   if (tid >= static_cast<uint>(nnz)) {
     return;
   }
 
   const I r = row[tid];
   const I c = col[tid];
-  if (r < I(0) || static_cast<int>(r) >= n_rows) {
+  // An entry the conversion drops cannot influence the output, so its gradient
+  // is zero. This has to use the same predicate as the conversion, on both
+  // coordinates: the earlier form cast the row to int, which let a 64-bit row
+  // above INT_MAX past the check and then indexed the pointer array with it.
+  if (!coo_entry_in_range(r, c, n_rows, n_cols)) {
     out[tid] = T(0);
     return;
   }
@@ -105,9 +128,9 @@ template <typename T, typename I>
 
 #define INSTANTIATE_COO_TOCSR_RANK(NAME, T, I)                                 \
   template [[host_name("coo_tocsr_rank_" #NAME)]] [[kernel]] void              \
-  coo_tocsr_rank_kernel<T, I>(device const T *, device const I *,              \
-                              device const I *, device T *, device I *,        \
-                              constant int &, uint)
+  coo_tocsr_rank_kernel<T, I>(                                                 \
+      device const T *, device const I *, device const I *, device T *,        \
+      device I *, constant int &, constant int &, constant int &, uint)
 
 INSTANTIATE_COO_TOCSR_RANK(float32_int32, float, int);
 INSTANTIATE_COO_TOCSR_RANK(float32_int64, float, long);
@@ -121,17 +144,20 @@ INSTANTIATE_COO_TOCSR_RANK(complex64_int64, complex64_t, long);
 #undef INSTANTIATE_COO_TOCSR_RANK
 
 template [[host_name("coo_tocsr_indptr_int32")]] [[kernel]] void
-coo_tocsr_indptr_kernel<int>(device const int *, device int *, constant int &,
+coo_tocsr_indptr_kernel<int>(device const int *, device const int *,
+                             device int *, constant int &, constant int &,
                              constant int &, uint);
 template [[host_name("coo_tocsr_indptr_int64")]] [[kernel]] void
-coo_tocsr_indptr_kernel<long>(device const long *, device long *,
-                              constant int &, constant int &, uint);
+coo_tocsr_indptr_kernel<long>(device const long *, device const long *,
+                              device long *, constant int &, constant int &,
+                              constant int &, uint);
 
 #define INSTANTIATE_COO_TOCSR_DATA_VJP(NAME, T, I)                             \
   template [[host_name("coo_tocsr_data_vjp_" #NAME)]] [[kernel]] void          \
   coo_tocsr_data_vjp_kernel<T, I>(                                             \
       device const T *, device const I *, device const I *, device const I *,  \
-      device const I *, device T *, constant int &, constant int &, uint)
+      device const I *, device T *, constant int &, constant int &,            \
+      constant int &, uint)
 
 INSTANTIATE_COO_TOCSR_DATA_VJP(float32_int32, float, int);
 INSTANTIATE_COO_TOCSR_DATA_VJP(float32_int64, float, long);

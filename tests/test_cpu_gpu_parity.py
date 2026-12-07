@@ -120,7 +120,7 @@ def _reduction_results(csr, coo, csc):
 
 
 @pytest.mark.gpu
-def test_sparse_dense_ops_match_dense_mlx_on_available_devices():
+def test_sparse_dense_ops_match_dense_mlx_on_available_devices(dense_reference_matmul):
     mx = pytest.importorskip("mlx.core")
     x_np = np.array([3.0, 10.0, 7.0, -2.0], dtype=np.float32)
     rhs_np = np.arange(20, dtype=np.float32).reshape(4, 5) / 10.0
@@ -133,7 +133,9 @@ def test_sparse_dense_ops_match_dense_mlx_on_available_devices():
         rhs = mx.array(rhs_np)
 
         np.testing.assert_allclose(np.array(csr @ x), np.array(dense @ x))
-        np.testing.assert_allclose(np.array(csr @ rhs), np.array(dense @ rhs))
+        np.testing.assert_allclose(
+            np.array(csr @ rhs), np.array(dense_reference_matmul(dense, rhs))
+        )
         np.testing.assert_allclose(np.array(csr.T.todense()), np.array(dense.T))
 
 

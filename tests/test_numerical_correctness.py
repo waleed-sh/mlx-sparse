@@ -34,7 +34,9 @@ def _csr_from_scipy(mx, scipy_matrix, *, dtype):
     )
 
 
-def test_random_csr_matvec_and_matmul_match_mlx_numpy_and_scipy(mx, scipy_sparse):
+def test_random_csr_matvec_and_matmul_match_mlx_numpy_and_scipy(
+    mx, scipy_sparse, dense_reference_matmul
+):
     rng = np.random.default_rng(20260521)
     scipy_csr = scipy_sparse.random(
         48,
@@ -63,7 +65,7 @@ def test_random_csr_matvec_and_matmul_match_mlx_numpy_and_scipy(mx, scipy_sparse
     np.testing.assert_allclose(sparse_vec, scipy_vec, rtol=1e-5, atol=1e-5)
 
     sparse_mat = to_numpy(csr @ mx.array(rhs_np))
-    mlx_mat = to_numpy(dense_mx @ mx.array(rhs_np))
+    mlx_mat = to_numpy(dense_reference_matmul(dense_mx, mx.array(rhs_np)))
     numpy_mat = dense_np @ rhs_np
     scipy_mat = scipy_csr @ rhs_np
     np.testing.assert_allclose(sparse_mat, mlx_mat, rtol=1e-5, atol=1e-5)

@@ -184,18 +184,16 @@ void symbolic_cpu_impl(const mx::array &lhs_indices,
       int row_count = 0;
       for (LhsI lhs_pos = lhs_indptr_ptr[row];
            lhs_pos < lhs_indptr_ptr[row + 1]; ++lhs_pos) {
-        const int rhs_row = static_cast<int>(lhs_indices_ptr[lhs_pos]);
-        if (rhs_row < 0 || rhs_row >= rhs_n_rows) {
-          throw std::invalid_argument(
-              "coo_matmat lhs columns contain an out-of-bounds entry.");
+        if (!sparse_index_in_range(lhs_indices_ptr[lhs_pos], rhs_n_rows)) {
+          continue;
         }
+        const int rhs_row = static_cast<int>(lhs_indices_ptr[lhs_pos]);
         for (RhsI rhs_pos = rhs_indptr_ptr[rhs_row];
              rhs_pos < rhs_indptr_ptr[rhs_row + 1]; ++rhs_pos) {
-          const int col = static_cast<int>(rhs_indices_ptr[rhs_pos]);
-          if (col < 0 || col >= rhs_n_cols) {
-            throw std::invalid_argument(
-                "coo_matmat rhs columns contain an out-of-bounds entry.");
+          if (!sparse_index_in_range(rhs_indices_ptr[rhs_pos], rhs_n_cols)) {
+            continue;
           }
+          const int col = static_cast<int>(rhs_indices_ptr[rhs_pos]);
           if (marker[static_cast<size_t>(col)] != row) {
             marker[static_cast<size_t>(col)] = row;
             row_count += 1;
@@ -259,19 +257,17 @@ void numeric_cpu_impl(const mx::array &lhs_data, const mx::array &lhs_indices,
       columns.clear();
       for (LhsI lhs_pos = lhs_indptr_ptr[row];
            lhs_pos < lhs_indptr_ptr[row + 1]; ++lhs_pos) {
-        const int rhs_row = static_cast<int>(lhs_indices_ptr[lhs_pos]);
-        if (rhs_row < 0 || rhs_row >= rhs_n_rows) {
-          throw std::invalid_argument(
-              "coo_matmat lhs columns contain an out-of-bounds entry.");
+        if (!sparse_index_in_range(lhs_indices_ptr[lhs_pos], rhs_n_rows)) {
+          continue;
         }
+        const int rhs_row = static_cast<int>(lhs_indices_ptr[lhs_pos]);
         const auto lhs_value = lhs_data_ptr[lhs_pos];
         for (RhsI rhs_pos = rhs_indptr_ptr[rhs_row];
              rhs_pos < rhs_indptr_ptr[rhs_row + 1]; ++rhs_pos) {
-          const int col = static_cast<int>(rhs_indices_ptr[rhs_pos]);
-          if (col < 0 || col >= rhs_n_cols) {
-            throw std::invalid_argument(
-                "coo_matmat rhs columns contain an out-of-bounds entry.");
+          if (!sparse_index_in_range(rhs_indices_ptr[rhs_pos], rhs_n_cols)) {
+            continue;
           }
+          const int col = static_cast<int>(rhs_indices_ptr[rhs_pos]);
           const auto col_index = static_cast<size_t>(col);
           if (marker[col_index] != row) {
             marker[col_index] = row;
@@ -537,11 +533,10 @@ std::vector<int64_t> coo_row_work(const std::vector<int> &lhs_offsets,
     for (int lp = lhs_offsets[static_cast<size_t>(row)];
          lp < lhs_offsets[static_cast<size_t>(row) + 1]; ++lp) {
       const int lhs_pos = lhs_positions[static_cast<size_t>(lp)];
-      const int rhs_row = static_cast<int>(lhs_col_ptr[lhs_pos]);
-      if (rhs_row < 0 || rhs_row >= rhs_n_rows) {
-        throw std::invalid_argument(
-            "coo_matmat lhs coordinates contain an out-of-bounds column.");
+      if (!sparse_index_in_range(lhs_col_ptr[lhs_pos], rhs_n_rows)) {
+        continue;
       }
+      const int rhs_row = static_cast<int>(lhs_col_ptr[lhs_pos]);
       row_work = saturated_add(
           row_work,
           static_cast<int64_t>(rhs_offsets[static_cast<size_t>(rhs_row) + 1] -
@@ -584,21 +579,19 @@ coo_matmat_impl(mx::array lhs_data, mx::array lhs_row, mx::array lhs_col,
   std::vector<int> lhs_counts(static_cast<size_t>(lhs_n_rows), 0);
   std::vector<int> rhs_counts(static_cast<size_t>(rhs_n_rows), 0);
   for (int p = 0; p < lhs_nnz; ++p) {
-    const int row = static_cast<int>(lhs_row_ptr[p]);
-    const int col = static_cast<int>(lhs_col_ptr[p]);
-    if (row < 0 || row >= lhs_n_rows || col < 0 || col >= lhs_n_cols) {
-      throw std::invalid_argument(
-          "coo_matmat lhs coordinates contain an out-of-bounds entry.");
+    if (!coo_entry_in_range(lhs_row_ptr[p], lhs_col_ptr[p], lhs_n_rows,
+                            lhs_n_cols)) {
+      continue;
     }
+    const int row = static_cast<int>(lhs_row_ptr[p]);
     lhs_counts[static_cast<size_t>(row)] += 1;
   }
   for (int p = 0; p < rhs_nnz; ++p) {
-    const int row = static_cast<int>(rhs_row_ptr[p]);
-    const int col = static_cast<int>(rhs_col_ptr[p]);
-    if (row < 0 || row >= rhs_n_rows || col < 0 || col >= rhs_n_cols) {
-      throw std::invalid_argument(
-          "coo_matmat rhs coordinates contain an out-of-bounds entry.");
+    if (!coo_entry_in_range(rhs_row_ptr[p], rhs_col_ptr[p], rhs_n_rows,
+                            rhs_n_cols)) {
+      continue;
     }
+    const int row = static_cast<int>(rhs_row_ptr[p]);
     rhs_counts[static_cast<size_t>(row)] += 1;
   }
 
@@ -609,11 +602,19 @@ coo_matmat_impl(mx::array lhs_data, mx::array lhs_row, mx::array lhs_col,
   auto lhs_cursor = lhs_offsets;
   auto rhs_cursor = rhs_offsets;
   for (int p = 0; p < lhs_nnz; ++p) {
+    if (!coo_entry_in_range(lhs_row_ptr[p], lhs_col_ptr[p], lhs_n_rows,
+                            lhs_n_cols)) {
+      continue;
+    }
     const int row = static_cast<int>(lhs_row_ptr[p]);
     lhs_positions[static_cast<size_t>(lhs_cursor[static_cast<size_t>(row)]++)] =
         p;
   }
   for (int p = 0; p < rhs_nnz; ++p) {
+    if (!coo_entry_in_range(rhs_row_ptr[p], rhs_col_ptr[p], rhs_n_rows,
+                            rhs_n_cols)) {
+      continue;
+    }
     const int row = static_cast<int>(rhs_row_ptr[p]);
     rhs_positions[static_cast<size_t>(rhs_cursor[static_cast<size_t>(row)]++)] =
         p;
@@ -732,21 +733,19 @@ coo_matmat_parallel_impl(mx::array lhs_data, mx::array lhs_row,
   std::vector<int> lhs_counts(static_cast<size_t>(lhs_n_rows), 0);
   std::vector<int> rhs_counts(static_cast<size_t>(rhs_n_rows), 0);
   for (int p = 0; p < lhs_nnz; ++p) {
-    const int row = static_cast<int>(lhs_row_ptr[p]);
-    const int col = static_cast<int>(lhs_col_ptr[p]);
-    if (row < 0 || row >= lhs_n_rows || col < 0 || col >= lhs_n_cols) {
-      throw std::invalid_argument(
-          "coo_matmat lhs coordinates contain an out-of-bounds entry.");
+    if (!coo_entry_in_range(lhs_row_ptr[p], lhs_col_ptr[p], lhs_n_rows,
+                            lhs_n_cols)) {
+      continue;
     }
+    const int row = static_cast<int>(lhs_row_ptr[p]);
     lhs_counts[static_cast<size_t>(row)] += 1;
   }
   for (int p = 0; p < rhs_nnz; ++p) {
-    const int row = static_cast<int>(rhs_row_ptr[p]);
-    const int col = static_cast<int>(rhs_col_ptr[p]);
-    if (row < 0 || row >= rhs_n_rows || col < 0 || col >= rhs_n_cols) {
-      throw std::invalid_argument(
-          "coo_matmat rhs coordinates contain an out-of-bounds entry.");
+    if (!coo_entry_in_range(rhs_row_ptr[p], rhs_col_ptr[p], rhs_n_rows,
+                            rhs_n_cols)) {
+      continue;
     }
+    const int row = static_cast<int>(rhs_row_ptr[p]);
     rhs_counts[static_cast<size_t>(row)] += 1;
   }
 
@@ -757,11 +756,19 @@ coo_matmat_parallel_impl(mx::array lhs_data, mx::array lhs_row,
   auto lhs_cursor = lhs_offsets;
   auto rhs_cursor = rhs_offsets;
   for (int p = 0; p < lhs_nnz; ++p) {
+    if (!coo_entry_in_range(lhs_row_ptr[p], lhs_col_ptr[p], lhs_n_rows,
+                            lhs_n_cols)) {
+      continue;
+    }
     const int row = static_cast<int>(lhs_row_ptr[p]);
     lhs_positions[static_cast<size_t>(lhs_cursor[static_cast<size_t>(row)]++)] =
         p;
   }
   for (int p = 0; p < rhs_nnz; ++p) {
+    if (!coo_entry_in_range(rhs_row_ptr[p], rhs_col_ptr[p], rhs_n_rows,
+                            rhs_n_cols)) {
+      continue;
+    }
     const int row = static_cast<int>(rhs_row_ptr[p]);
     rhs_positions[static_cast<size_t>(rhs_cursor[static_cast<size_t>(row)]++)] =
         p;
@@ -1498,7 +1505,11 @@ coo_matmat(const mx::array &lhs_data, const mx::array &lhs_row,
                              rhs_n_cols, out_index_dtype);
   }
 
-  const int requested_workers = configured_spgemm_worker_count();
+  const int requested_workers =
+      rhs_n_cols == 1
+          ? sparse_vector_product_workers(lhs_data.size(), rhs_data.size(),
+                                          rhs_n_rows, lhs_n_rows)
+          : configured_spgemm_worker_count();
   if (lhs_data.dtype() == mx::float32) {
     return dispatch_lhs<float>(lhs_data, lhs_row, lhs_col, rhs_data, rhs_row,
                                rhs_col, lhs_n_rows, lhs_n_cols, rhs_n_rows,

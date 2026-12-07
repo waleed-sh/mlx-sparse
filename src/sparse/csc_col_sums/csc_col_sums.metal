@@ -9,6 +9,8 @@ template <typename T, typename I>
                                     device const I *indptr [[buffer(1)]],
                                     device T *out [[buffer(2)]],
                                     constant int &n_cols [[buffer(3)]],
+                                    device const I *indices [[buffer(4)]],
+                                    constant int &n_rows [[buffer(5)]],
                                     uint col [[thread_position_in_grid]]) {
   if (static_cast<int>(col) >= n_cols) {
     return;
@@ -16,6 +18,9 @@ template <typename T, typename I>
 
   typename sparse_accumulator<T>::type acc = sparse_accumulator<T>::zero();
   for (I p = indptr[col]; p < indptr[col + 1]; ++p) {
+    if (!sparse_index_in_range(indices[p], n_rows)) {
+      continue;
+    }
     acc += typename sparse_accumulator<T>::type(data[p]);
   }
   out[col] = sparse_accumulator<T>::cast(acc);
@@ -24,7 +29,8 @@ template <typename T, typename I>
 #define INSTANTIATE_CSC_COL_SUMS(NAME, T, I)                                   \
   template [[host_name("csc_col_sums_" #NAME)]] [[kernel]] void                \
   csc_col_sums_kernel<T, I>(device const T *, device const I *, device T *,    \
-                            constant int &, uint)
+                            constant int &, device const I *, constant int &,  \
+                            uint)
 
 INSTANTIATE_CSC_COL_SUMS(float32_int32, float, int);
 INSTANTIATE_CSC_COL_SUMS(float32_int64, float, long);
@@ -41,6 +47,7 @@ template <typename T, typename I>
 [[kernel]] void csc_col_sums_vector_kernel(
     device const T *data [[buffer(0)]], device const I *indptr [[buffer(1)]],
     device T *out [[buffer(2)]], constant int &n_cols [[buffer(3)]],
+    device const I *indices [[buffer(4)]], constant int &n_rows [[buffer(5)]],
     uint2 group_id [[threadgroup_position_in_grid]],
     uint2 group_count [[threadgroups_per_grid]],
     uint lane [[thread_index_in_threadgroup]],
@@ -58,6 +65,9 @@ template <typename T, typename I>
   const I start = indptr[col];
   const I end = indptr[col + 1];
   for (I p = start + static_cast<I>(lane); p < end; p += 128) {
+    if (!sparse_index_in_range(indices[p], n_rows)) {
+      continue;
+    }
     acc += typename sparse_accumulator<T>::type(data[p]);
   }
 
@@ -71,9 +81,9 @@ template <typename T, typename I>
 
 #define INSTANTIATE_CSC_COL_SUMS_VECTOR(NAME, T, I)                            \
   template [[host_name("csc_col_sums_vector_" #NAME)]] [[kernel]] void         \
-  csc_col_sums_vector_kernel<T, I>(device const T *, device const I *,         \
-                                   device T *, constant int &, uint2, uint2,   \
-                                   uint, uint, uint, uint)
+  csc_col_sums_vector_kernel<T, I>(                                            \
+      device const T *, device const I *, device T *, constant int &,          \
+      device const I *, constant int &, uint2, uint2, uint, uint, uint, uint)
 
 INSTANTIATE_CSC_COL_SUMS_VECTOR(float32_int32, float, int);
 INSTANTIATE_CSC_COL_SUMS_VECTOR(float32_int64, float, long);

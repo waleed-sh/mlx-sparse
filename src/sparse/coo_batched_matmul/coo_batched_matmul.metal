@@ -30,6 +30,9 @@ template <typename I>
   const int rem = static_cast<int>(tid) - batch * per_batch;
   const int p = rem / rhs_cols;
   const int k = rem - p * rhs_cols;
+  if (!coo_entry_in_range(row[p], col[p], n_rows, n_cols)) {
+    return;
+  }
   const int rhs_batch = batch * n_cols * rhs_cols;
   const int out_batch = batch * n_rows * rhs_cols;
   device atomic_float *atomic_out =
@@ -59,6 +62,9 @@ template <typename T, typename I>
     const int out_batch = batch * n_rows * rhs_cols;
     const int rhs_batch = batch * n_cols * rhs_cols;
     for (int p = 0; p < nnz; ++p) {
+      if (!coo_entry_in_range(row[p], col[p], n_rows, n_cols)) {
+        continue;
+      }
       const int out_offset = out_batch + static_cast<int>(row[p]) * rhs_cols;
       const int rhs_offset = rhs_batch + static_cast<int>(col[p]) * rhs_cols;
       for (int k = 0; k < rhs_cols; ++k) {

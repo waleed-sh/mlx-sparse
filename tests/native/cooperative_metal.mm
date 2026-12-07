@@ -112,6 +112,8 @@ int main(int argc, const char **argv) {
           bind(pointer_buffer, 1);
           bind(output, 2);
           scalar(3, 3);
+          bind(index_buffer, 4);
+          scalar(32, 5);
         } else {
           bind(index_buffer, 1);
           bind(pointer_buffer, 2);
@@ -130,6 +132,9 @@ int main(int argc, const char **argv) {
               }
             } else if (matrix) {
               scalar(width, 6);
+              scalar(32, 7);
+            } else {
+              scalar(32, 6);
             }
           }
         }

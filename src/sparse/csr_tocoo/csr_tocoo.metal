@@ -19,7 +19,11 @@ template <typename I>
 [[kernel]] void csr_tocoo_row_kernel(device const I *indptr [[buffer(0)]],
                                      device I *row [[buffer(1)]],
                                      constant int &n_rows [[buffer(2)]],
+                                     constant int &nnz [[buffer(3)]],
                                      uint r [[thread_position_in_grid]]) {
+  for (I p = indptr[n_rows] + I(r); p < I(nnz); p += I(max(n_rows, 1))) {
+    row[p] = I(-1);
+  }
   if (r >= static_cast<uint>(n_rows)) {
     return;
   }
@@ -30,7 +34,7 @@ template <typename I>
 
 template [[host_name("csr_tocoo_row_int32")]] [[kernel]] void
 csr_tocoo_row_kernel<int>(device const int *, device int *, constant int &,
-                          uint);
+                          constant int &, uint);
 template [[host_name("csr_tocoo_row_int64")]] [[kernel]] void
 csr_tocoo_row_kernel<long>(device const long *, device long *, constant int &,
-                           uint);
+                           constant int &, uint);

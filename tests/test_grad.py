@@ -85,7 +85,9 @@ def test_csr_matmul_dense_rhs_gradient_matches_dense_mlx(mx):
     )
 
 
-def test_csr_batched_matvec_data_and_rhs_gradients_match_dense_mlx(mx):
+def test_csr_batched_matvec_data_and_rhs_gradients_match_dense_mlx(
+    mx, dense_reference_matmul
+):
     row_np = np.array([0, 0, 2, 2], dtype=np.int32)
     col_np = np.array([0, 2, 1, 3], dtype=np.int32)
     indptr_np = np.array([0, 2, 2, 4], dtype=np.int32)
@@ -111,7 +113,7 @@ def test_csr_batched_matvec_data_and_rhs_gradients_match_dense_mlx(mx):
         return mx.sum(y * y)
 
     def dense_loss(matrix, vectors):
-        y = vectors @ mx.transpose(matrix)
+        y = dense_reference_matmul(vectors, mx.transpose(matrix))
         return mx.sum(y * y)
 
     grad_data_sparse, grad_rhs_sparse = mx.grad(sparse_loss, argnums=(0, 1))(data, rhs)
@@ -131,7 +133,9 @@ def test_csr_batched_matvec_data_and_rhs_gradients_match_dense_mlx(mx):
     )
 
 
-def test_csr_batched_matmul_data_and_rhs_gradients_match_dense_mlx(mx):
+def test_csr_batched_matmul_data_and_rhs_gradients_match_dense_mlx(
+    mx, dense_reference_matmul
+):
     row_np = np.array([0, 0, 2, 2], dtype=np.int32)
     col_np = np.array([0, 2, 1, 3], dtype=np.int32)
     indptr_np = np.array([0, 2, 2, 4], dtype=np.int32)
@@ -157,7 +161,7 @@ def test_csr_batched_matmul_data_and_rhs_gradients_match_dense_mlx(mx):
         return mx.sum(y * y)
 
     def dense_loss(matrix, matrices):
-        y = matrix[None, :, :] @ matrices
+        y = dense_reference_matmul(matrix, matrices)
         return mx.sum(y * y)
 
     grad_data_sparse, grad_rhs_sparse = mx.grad(sparse_loss, argnums=(0, 1))(data, rhs)
@@ -355,7 +359,9 @@ def test_csr_matvec_low_precision_vjp_matches_dense_mlx(mx, dtype_name, rtol, at
     )
 
 
-def test_coo_matmul_data_rhs_gradients_and_jvp_vjp_match_dense_mlx(mx):
+def test_coo_matmul_data_rhs_gradients_and_jvp_vjp_match_dense_mlx(
+    mx, dense_reference_matmul
+):
     row_np = np.array([0, 0, 1, 2, 2], dtype=np.int32)
     col_np = np.array([0, 2, 1, 0, 3], dtype=np.int32)
     data_np = np.array([2.0, -1.0, 0.5, 3.0, -2.0], dtype=np.float32)
@@ -375,7 +381,7 @@ def test_coo_matmul_data_rhs_gradients_and_jvp_vjp_match_dense_mlx(mx):
         return mx.sum(y * y)
 
     def dense_loss(matrix, matrix_rhs):
-        y = matrix @ matrix_rhs
+        y = dense_reference_matmul(matrix, matrix_rhs)
         return mx.sum(y * y)
 
     grad_data_sparse, grad_rhs_sparse = mx.grad(sparse_loss, argnums=(0, 1))(data, rhs)
@@ -395,15 +401,21 @@ def test_coo_matmul_data_rhs_gradients_and_jvp_vjp_match_dense_mlx(mx):
     cotangent = mx.array(np.ones((3, 3), dtype=np.float32))
     coo = ms.coo_array((data, (row, col)), shape=(3, 4))
     _, sparse_jvp = mx.jvp(lambda x: coo @ x, (rhs,), (tangent,))
-    _, dense_jvp = mx.jvp(lambda x: dense @ x, (rhs,), (tangent,))
+    _, dense_jvp = mx.jvp(
+        lambda x: dense_reference_matmul(dense, x), (rhs,), (tangent,)
+    )
     _, sparse_vjp = mx.vjp(lambda x: coo @ x, (rhs,), (cotangent,))
-    _, dense_vjp = mx.vjp(lambda x: dense @ x, (rhs,), (cotangent,))
+    _, dense_vjp = mx.vjp(
+        lambda x: dense_reference_matmul(dense, x), (rhs,), (cotangent,)
+    )
 
     np.testing.assert_allclose(to_numpy(sparse_jvp[0]), to_numpy(dense_jvp[0]))
     np.testing.assert_allclose(to_numpy(sparse_vjp[0]), to_numpy(dense_vjp[0]))
 
 
-def test_csc_batched_products_data_rhs_gradients_match_dense_mlx(mx):
+def test_csc_batched_products_data_rhs_gradients_match_dense_mlx(
+    mx, dense_reference_matmul
+):
     row_np = np.array([0, 0, 1, 2, 2], dtype=np.int32)
     col_np = np.array([0, 2, 1, 0, 3], dtype=np.int32)
     data_np = np.array([2.0, -1.0, 0.5, 3.0, -2.0], dtype=np.float32)
@@ -433,7 +445,7 @@ def test_csc_batched_products_data_rhs_gradients_match_dense_mlx(mx):
         return mx.sum(y * y)
 
     def dense_loss(matrix, matrices):
-        y = matrix[None, :, :] @ matrices
+        y = dense_reference_matmul(matrix, matrices)
         return mx.sum(y * y)
 
     grad_data_sparse, grad_rhs_sparse = mx.grad(sparse_loss, argnums=(0, 1))(data, rhs)

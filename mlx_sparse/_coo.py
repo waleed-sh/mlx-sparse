@@ -68,6 +68,12 @@ class COOArray:
     Construct through :func:`coo_array` to validate buffers and declarations.
     Direct ``COOArray`` construction only normalizes the shape.
 
+    Native products, reductions, materialization, and format conversions
+    discard out-of-range coordinates without reading or writing outside the
+    corresponding dense dimensions. Full validation rejects such coordinates.
+    Pointer arrays must still be valid. See :ref:`invalid-index-guards` for
+    the operation scope and conversion storage behavior.
+
     Args:
         data: Non-zero values, shape ``(nnz,)``.
         row: Row coordinates, shape ``(nnz,)``.
@@ -134,6 +140,11 @@ class COOArray:
         Sorts entries by row then column and builds a ``(n_rows + 1,)`` row
         pointer array. Duplicate ``(row, col)`` entries are preserved in the
         raw output. Pass ``canonical=True`` to sum them.
+
+        Out-of-range entries are discarded. Raw output keeps the input buffer
+        length and zero-fills unused slots beyond ``indptr[-1]``. Pass
+        ``canonical=True`` for compact buffers with duplicates combined.
+        See :ref:`invalid-index-guards`.
 
         Args:
             canonical: If ``True``, call :meth:`~CSRArray.canonicalize` on the
@@ -306,6 +317,11 @@ class COOArray:
 
         This returns a new CSCArray with the data multiplied by the number, and
         therefore does not in-place mutate the current CSCArray.
+
+        Out-of-range entries are discarded. Raw output keeps the input buffer
+        length and zero-fills unused slots beyond ``indptr[-1]``. Pass
+        ``canonical=True`` for compact buffers with duplicates combined.
+        See :ref:`invalid-index-guards`.
 
         Args:
             other: A valid number (complex or not).

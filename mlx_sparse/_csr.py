@@ -69,6 +69,12 @@ class CSRArray:
     Construct through :func:`csr_array` to validate buffers and declarations.
     Direct ``CSRArray`` construction only normalizes the shape.
 
+    Native products, reductions, materialization, and format conversions
+    discard out-of-range coordinates without reading or writing outside the
+    corresponding dense dimensions. Full validation rejects such coordinates.
+    Pointer arrays must still be valid. See :ref:`invalid-index-guards` for
+    the operation scope and conversion storage behavior.
+
     Args:
         data: Non-zero values, shape ``(nnz,)``.
         indices: Column indices, shape ``(nnz,)``.
@@ -104,7 +110,11 @@ class CSRArray:
 
     @property
     def nnz(self) -> int:
-        """Number of stored values (including any duplicates)."""
+        """Stored buffer length, including duplicates and unused conversion slots.
+
+        For raw conversions that discard invalid entries, ``indptr[-1]``
+        gives the active count. See :ref:`invalid-index-guards`.
+        """
         return int(self.data.shape[0])
 
     @property
@@ -280,6 +290,11 @@ class CSRArray:
     def tocsc(self, *, canonical: bool | None = None):
         """Convert to :class:`~mlx_sparse.CSCArray`.
 
+        Out-of-range entries are discarded. Raw output keeps the input buffer
+        length and zero-fills unused slots beyond ``indptr[-1]``. Pass
+        ``canonical=True`` for compact buffers with duplicates combined.
+        See :ref:`invalid-index-guards`.
+
         Args:
             canonical: If ``True``, canonicalize the returned CSC matrix. If
                 ``False`` or ``None`` (default), return the structural
@@ -323,6 +338,10 @@ class CSRArray:
         reuses the stored column-index and data arrays. When ``canonical=True``
         the CSR input is canonicalized first, producing row-major, duplicate-
         free COO coordinates with accurate canonical metadata.
+
+        Unused compressed slots receive a major coordinate of ``-1`` and
+        remain excluded from COO operations. Use ``canonical=True`` to compact
+        the source first. See :ref:`invalid-index-guards`.
 
         Args:
             canonical: If ``True``, canonicalize before conversion and mark

@@ -22,7 +22,7 @@
 #include <vector>
 
 #include "common/common.h"
-#include "common/cpu_parallel.h"
+#include "common/cpu_product.h"
 #include "common/metal_dispatch.h"
 #include "common/vmap.h"
 #include "mlx/allocator.h"
@@ -77,40 +77,62 @@ private:
   int n_cols_;
 };
 
-template <typename T, typename I>
+template <bool Checked, typename T, typename I>
+inline typename Accumulator<T>::Type csr_matvec_product(T value, const T *x,
+                                                        I index, int n_cols) {
+  return (!Checked || sparse_index_in_range(index, n_cols))
+             ? multiply_accumulate<T>(value, x[index])
+             : Accumulator<T>::zero();
+}
+
+template <bool Checked, typename T, typename I>
 typename Accumulator<T>::Type
 csr_matvec_row_accum(const T *data_ptr, const I *indices_ptr, I begin, I end,
-                     const T *x_ptr) {
+                     const T *x_ptr, int n_cols) {
   using AccT = typename Accumulator<T>::Type;
   switch (end - begin) {
   case 0:
     return Accumulator<T>::zero();
   case 1:
-    return multiply_accumulate<T>(data_ptr[begin], x_ptr[indices_ptr[begin]]);
+    return csr_matvec_product<Checked>(data_ptr[begin], x_ptr,
+                                       indices_ptr[begin], n_cols);
   case 2:
-    return multiply_accumulate<T>(data_ptr[begin], x_ptr[indices_ptr[begin]]) +
-           multiply_accumulate<T>(data_ptr[begin + 1],
-                                  x_ptr[indices_ptr[begin + 1]]);
+    return csr_matvec_product<Checked>(data_ptr[begin], x_ptr,
+                                       indices_ptr[begin], n_cols) +
+           csr_matvec_product<Checked>(data_ptr[begin + 1], x_ptr,
+                                       indices_ptr[begin + 1], n_cols);
   case 3:
-    return multiply_accumulate<T>(data_ptr[begin], x_ptr[indices_ptr[begin]]) +
-           multiply_accumulate<T>(data_ptr[begin + 1],
-                                  x_ptr[indices_ptr[begin + 1]]) +
-           multiply_accumulate<T>(data_ptr[begin + 2],
-                                  x_ptr[indices_ptr[begin + 2]]);
+    return csr_matvec_product<Checked>(data_ptr[begin], x_ptr,
+                                       indices_ptr[begin], n_cols) +
+           csr_matvec_product<Checked>(data_ptr[begin + 1], x_ptr,
+                                       indices_ptr[begin + 1], n_cols) +
+           csr_matvec_product<Checked>(data_ptr[begin + 2], x_ptr,
+                                       indices_ptr[begin + 2], n_cols);
   case 4:
-    return multiply_accumulate<T>(data_ptr[begin], x_ptr[indices_ptr[begin]]) +
-           multiply_accumulate<T>(data_ptr[begin + 1],
-                                  x_ptr[indices_ptr[begin + 1]]) +
-           multiply_accumulate<T>(data_ptr[begin + 2],
-                                  x_ptr[indices_ptr[begin + 2]]) +
-           multiply_accumulate<T>(data_ptr[begin + 3],
-                                  x_ptr[indices_ptr[begin + 3]]);
+    return csr_matvec_product<Checked>(data_ptr[begin], x_ptr,
+                                       indices_ptr[begin], n_cols) +
+           csr_matvec_product<Checked>(data_ptr[begin + 1], x_ptr,
+                                       indices_ptr[begin + 1], n_cols) +
+           csr_matvec_product<Checked>(data_ptr[begin + 2], x_ptr,
+                                       indices_ptr[begin + 2], n_cols) +
+           csr_matvec_product<Checked>(data_ptr[begin + 3], x_ptr,
+                                       indices_ptr[begin + 3], n_cols);
   default:
     AccT acc = Accumulator<T>::zero();
     for (I p = begin; p < end; ++p) {
-      acc += multiply_accumulate<T>(data_ptr[p], x_ptr[indices_ptr[p]]);
+      acc += csr_matvec_product<Checked>(data_ptr[p], x_ptr, indices_ptr[p],
+                                         n_cols);
     }
     return acc;
+  }
+}
+
+template <bool Checked, typename T, typename I>
+void csr_vector_rows(const T *data, const I *indices, const I *ptr, const T *x,
+                     T *out, int first, int last, int cols) {
+  for (int row = first; row < last; ++row) {
+    out[row] = Accumulator<T>::cast(csr_matvec_row_accum<Checked>(
+        data, indices, ptr[row], ptr[row + 1], x, cols));
   }
 }
 
@@ -119,7 +141,7 @@ void csr_matvec_cpu_impl(const mx::array &data, const mx::array &indices,
                          const mx::array &indptr, const mx::array &x,
                          mx::array &out, int n_rows, mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
-  const int requested_workers = configured_cpu_worker_count();
+  const int workers = cpu_product_workers(data.size(), n_rows, 1, 1, n_rows);
 
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
@@ -133,38 +155,30 @@ void csr_matvec_cpu_impl(const mx::array &data, const mx::array &indices,
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     x = mx::array::unsafe_weak_copy(x),
                     out = mx::array::unsafe_weak_copy(out), n_rows,
-                    requested_workers]() mutable {
-    using AccT = typename Accumulator<T>::Type;
+                    workers]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
     const auto *x_ptr = x.data<T>();
     auto *out_ptr = out.data<T>();
+    const int n_cols = static_cast<int>(x.size());
 
-    auto compute_rows = [&](CpuRange range) {
-      for (int row = range.begin; row < range.end; ++row) {
-        const auto acc = csr_matvec_row_accum<T, I>(
-            data_ptr, indices_ptr, indptr_ptr[row], indptr_ptr[row + 1], x_ptr);
-        out_ptr[row] = Accumulator<T>::cast(static_cast<AccT>(acc));
+    auto compute_rows = [&](int, int first, int last) {
+      const I start = indptr_ptr[first];
+      const I count = indptr_ptr[last] - start;
+      // A vectorizable validation pass amortizes bounds checks over longer
+      // ranges. Invalid coordinates take the full-width checked loop.
+      if (count >= 4096 &&
+          sparse_indices_in_range(indices_ptr + start, count, n_cols)) {
+        csr_vector_rows<false>(data_ptr, indices_ptr, indptr_ptr, x_ptr,
+                               out_ptr, first, last, n_cols);
+      } else {
+        csr_vector_rows<true>(data_ptr, indices_ptr, indptr_ptr, x_ptr, out_ptr,
+                              first, last, n_cols);
       }
     };
 
-    if (requested_workers <= 1 || n_rows <= 0) {
-      compute_rows({0, n_rows});
-      return;
-    }
-
-    std::vector<int64_t> row_work(static_cast<size_t>(n_rows));
-    for (int row = 0; row < n_rows; ++row) {
-      row_work[static_cast<size_t>(row)] =
-          static_cast<int64_t>(indptr_ptr[row + 1] - indptr_ptr[row]);
-    }
-    const auto ranges = cpu_ranges_for_output_work(row_work, requested_workers);
-    if (ranges.size() <= 1) {
-      compute_rows({0, n_rows});
-      return;
-    }
-    parallel_for_cpu_ranges(ranges, compute_rows);
+    for_csr_product_rows(indptr_ptr, n_rows, 1, workers, compute_rows);
   });
 }
 
@@ -305,6 +319,7 @@ void CSRMatVec::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_input_array(x, 3);
   encoder.set_output_array(out, 4);
   encoder.set_bytes(n_rows_, 5);
+  encoder.set_bytes(n_cols_, 6);
 
   if (use_vector_kernel) {
     const auto threadgroups = static_cast<size_t>(n_rows_);

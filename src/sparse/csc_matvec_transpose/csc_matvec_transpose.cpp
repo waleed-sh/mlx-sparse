@@ -21,7 +21,7 @@
 #include <vector>
 
 #include "common/common.h"
-#include "common/cpu_parallel.h"
+#include "common/cpu_product.h"
 #include "common/metal_dispatch.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/cpu/encoder.h"
@@ -79,6 +79,7 @@ void csc_matvec_transpose_cpu_impl(const mx::array &data,
                                    mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
+  const int workers = cpu_product_workers(data.size(), n_cols, 1, 1, n_cols);
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
   encoder.set_input_array(indices);
@@ -90,36 +91,33 @@ void csc_matvec_transpose_cpu_impl(const mx::array &data,
                     indices = mx::array::unsafe_weak_copy(indices),
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     x = mx::array::unsafe_weak_copy(x),
-                    out = mx::array::unsafe_weak_copy(out), n_cols]() mutable {
+                    out = mx::array::unsafe_weak_copy(out), n_cols,
+                    workers]() mutable {
     using AccT = typename Accumulator<T>::Type;
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
     const auto *x_ptr = x.data<T>();
     auto *out_ptr = out.data<T>();
+    // The stored index addresses x, so x's own length is the bound and no
+    // extra dimension has to be threaded in.
+    const int n_rows = static_cast<int>(x.size());
 
-    auto compute_cols = [&](CpuRange range) {
-      for (int col = range.begin; col < range.end; ++col) {
+    auto compute_cols = [&](int, int first, int last) {
+      for (int col = first; col < last; ++col) {
         auto acc = Accumulator<T>::zero();
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
-          acc += multiply_accumulate<T>(data_ptr[p], x_ptr[indices_ptr[p]]);
+          const I row = indices_ptr[p];
+          if (!sparse_index_in_range(row, n_rows)) {
+            continue;
+          }
+          acc += multiply_accumulate<T>(data_ptr[p], x_ptr[row]);
         }
         out_ptr[col] = Accumulator<T>::cast(static_cast<AccT>(acc));
       }
     };
 
-    const int workers = configured_cpu_worker_count();
-    if (workers <= 1 || n_cols <= 0) {
-      compute_cols({0, n_cols});
-      return;
-    }
-    const auto ranges =
-        cpu_ranges_for_compressed_segments(indptr_ptr, n_cols, workers);
-    if (ranges.size() <= 1) {
-      compute_cols({0, n_cols});
-      return;
-    }
-    parallel_for_cpu_ranges(ranges, compute_cols);
+    for_csr_product_rows(indptr_ptr, n_cols, 1, workers, compute_cols);
   });
 }
 
@@ -253,6 +251,7 @@ void CSCMatVecTranspose::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_input_array(x, 3);
   encoder.set_output_array(out, 4);
   encoder.set_bytes(n_cols_, 5);
+  encoder.set_bytes(n_rows_, 6);
 
   if (use_vector_kernel) {
     const auto threadgroups = static_cast<size_t>(n_cols_);

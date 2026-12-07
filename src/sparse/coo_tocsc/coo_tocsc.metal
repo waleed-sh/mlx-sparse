@@ -15,37 +15,53 @@
 #include "common/metal_common.h"
 
 template <typename T, typename I>
-[[kernel]] void coo_tocsc_rank_kernel(device const T *data [[buffer(0)]],
-                                      device const I *row [[buffer(1)]],
-                                      device const I *col [[buffer(2)]],
-                                      device T *out_data [[buffer(3)]],
-                                      device I *out_indices [[buffer(4)]],
-                                      constant int &nnz [[buffer(5)]],
-                                      uint tid [[thread_position_in_grid]]) {
+[[kernel]] void coo_tocsc_rank_kernel(
+    device const T *data [[buffer(0)]], device const I *row [[buffer(1)]],
+    device const I *col [[buffer(2)]], device T *out_data [[buffer(3)]],
+    device I *out_indices [[buffer(4)]], constant int &nnz [[buffer(5)]],
+    constant int &n_rows [[buffer(6)]], constant int &n_cols [[buffer(7)]],
+    uint tid [[thread_position_in_grid]]) {
   if (tid >= static_cast<uint>(nnz)) {
+    return;
+  }
+
+  const I major = col[tid];
+  const I minor = row[tid];
+  if (!coo_entry_in_range(row[tid], col[tid], n_rows, n_cols)) {
+    int tail = 0;
+    for (int j = 0; j < nnz; ++j) {
+      const bool valid = coo_entry_in_range(row[j], col[j], n_rows, n_cols);
+      tail += valid || j < static_cast<int>(tid);
+    }
+    out_data[tail] = T(0);
+    out_indices[tail] = I(0);
     return;
   }
 
   int rank = 0;
   for (int j = 0; j < nnz; ++j) {
-    const bool less = col[j] < col[tid] ||
-                      (col[j] == col[tid] &&
-                       (row[j] < row[tid] ||
-                        (row[j] == row[tid] && j < static_cast<int>(tid))));
-    if (less) {
-      rank += 1;
-    }
+    const I other_major = col[j];
+    const I other_minor = row[j];
+    // An earlier major coordinate is already below the major dimension.
+    const bool earlier_major = sparse_index_in_range(other_major, int(major)) &&
+                               sparse_index_in_range(other_minor, n_rows);
+    const bool same_major =
+        other_major == major &&
+        (sparse_index_in_range(other_minor, int(minor)) ||
+         (other_minor == minor && j < static_cast<int>(tid)));
+    rank += earlier_major || same_major;
   }
-
   out_data[rank] = data[tid];
-  out_indices[rank] = row[tid];
+  out_indices[rank] = minor;
 }
 
 template <typename I>
-[[kernel]] void coo_tocsc_indptr_kernel(device const I *col [[buffer(0)]],
-                                        device I *out_indptr [[buffer(1)]],
-                                        constant int &nnz [[buffer(2)]],
-                                        constant int &n_cols [[buffer(3)]],
+[[kernel]] void coo_tocsc_indptr_kernel(device const I *row [[buffer(0)]],
+                                        device const I *col [[buffer(1)]],
+                                        device I *out_indptr [[buffer(2)]],
+                                        constant int &nnz [[buffer(3)]],
+                                        constant int &n_rows [[buffer(4)]],
+                                        constant int &n_cols [[buffer(5)]],
                                         uint tid [[thread_position_in_grid]]) {
   if (tid != 0) {
     return;
@@ -55,6 +71,9 @@ template <typename I>
     out_indptr[c] = I(0);
   }
   for (int p = 0; p < nnz; ++p) {
+    if (!coo_entry_in_range(row[p], col[p], n_rows, n_cols)) {
+      continue;
+    }
     out_indptr[static_cast<int>(col[p]) + 1] += I(1);
   }
   for (int c = 0; c < n_cols; ++c) {
@@ -64,9 +83,9 @@ template <typename I>
 
 #define INSTANTIATE_COO_TOCSC_RANK(NAME, T, I)                                 \
   template [[host_name("coo_tocsc_rank_" #NAME)]] [[kernel]] void              \
-  coo_tocsc_rank_kernel<T, I>(device const T *, device const I *,              \
-                              device const I *, device T *, device I *,        \
-                              constant int &, uint)
+  coo_tocsc_rank_kernel<T, I>(                                                 \
+      device const T *, device const I *, device const I *, device T *,        \
+      device I *, constant int &, constant int &, constant int &, uint)
 
 INSTANTIATE_COO_TOCSC_RANK(float32_int32, float, int);
 INSTANTIATE_COO_TOCSC_RANK(float32_int64, float, long);
@@ -80,8 +99,10 @@ INSTANTIATE_COO_TOCSC_RANK(complex64_int64, complex64_t, long);
 #undef INSTANTIATE_COO_TOCSC_RANK
 
 template [[host_name("coo_tocsc_indptr_int32")]] [[kernel]] void
-coo_tocsc_indptr_kernel<int>(device const int *, device int *, constant int &,
+coo_tocsc_indptr_kernel<int>(device const int *, device const int *,
+                             device int *, constant int &, constant int &,
                              constant int &, uint);
 template [[host_name("coo_tocsc_indptr_int64")]] [[kernel]] void
-coo_tocsc_indptr_kernel<long>(device const long *, device long *,
-                              constant int &, constant int &, uint);
+coo_tocsc_indptr_kernel<long>(device const long *, device const long *,
+                              device long *, constant int &, constant int &,
+                              constant int &, uint);

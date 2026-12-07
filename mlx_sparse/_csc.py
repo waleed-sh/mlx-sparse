@@ -55,6 +55,12 @@ class CSCArray:
     and any declared sorted or canonical format. Direct ``CSCArray``
     construction only normalizes the shape.
 
+    Native products, reductions, materialization, and format conversions
+    discard out-of-range coordinates without reading or writing outside the
+    corresponding dense dimensions. Full validation rejects such coordinates.
+    Pointer arrays must still be valid. See :ref:`invalid-index-guards` for
+    the operation scope and conversion storage behavior.
+
     Args:
         data: Non-zero values, shape ``(nnz,)``.
         indices: Row indices, shape ``(nnz,)``.
@@ -78,7 +84,11 @@ class CSCArray:
 
     @property
     def nnz(self) -> int:
-        """Number of stored values (including any duplicates)."""
+        """Stored buffer length, including duplicates and unused conversion slots.
+
+        For raw conversions that discard invalid entries, ``indptr[-1]``
+        gives the active count. See :ref:`invalid-index-guards`.
+        """
         return int(self.data.shape[0])
 
     @property
@@ -170,6 +180,11 @@ class CSCArray:
     def tocsr(self, *, canonical: bool | None = None) -> CSRArray:
         """Convert to :class:`~mlx_sparse.CSRArray`.
 
+        Out-of-range entries are discarded. Raw output keeps the input buffer
+        length and zero-fills unused slots beyond ``indptr[-1]``. Pass
+        ``canonical=True`` for compact buffers with duplicates combined.
+        See :ref:`invalid-index-guards`.
+
         Args:
             canonical: If ``True``, canonicalize the returned CSR matrix. If
                 ``False`` or ``None`` (default), return the structural
@@ -211,6 +226,10 @@ class CSCArray:
         coordinates and reuses row-index and data arrays. That order is
         column-major, so ``canonical=True`` first converts through native CSR
         canonicalization to produce row-major, duplicate-free COO coordinates.
+
+        Unused compressed slots receive a major coordinate of ``-1`` and
+        remain excluded from COO operations. Use ``canonical=True`` to compact
+        the source first. See :ref:`invalid-index-guards`.
 
         Args:
             canonical: If ``True``, return canonical row-major COO. If

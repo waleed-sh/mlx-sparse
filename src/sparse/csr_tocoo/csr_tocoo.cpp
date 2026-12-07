@@ -67,6 +67,7 @@ void csr_tocoo_row_cpu_impl(const mx::array &indptr, mx::array &row, int n_rows,
                     row = mx::array::unsafe_weak_copy(row), n_rows]() mutable {
     const auto *indptr_ptr = indptr.data<I>();
     auto *row_ptr = row.data<I>();
+    std::fill(row_ptr + indptr_ptr[n_rows], row_ptr + row.size(), I{-1});
 
     auto fill_rows = [&](CpuRange range) {
       for (int r = range.begin; r < range.end; ++r) {
@@ -121,6 +122,7 @@ void CSRToCOORow::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_input_array(indptr, 0);
   encoder.set_output_array(row, 1);
   encoder.set_bytes(n_rows_, 2);
+  encoder.set_bytes(static_cast<int>(row.size()), 3);
   const auto threads = std::max<size_t>(static_cast<size_t>(n_rows_), 1);
   auto group = std::min(threads, kernel->maxTotalThreadsPerThreadgroup());
   encoder.dispatch_threads(MTL::Size(threads, 1, 1), MTL::Size(group, 1, 1));

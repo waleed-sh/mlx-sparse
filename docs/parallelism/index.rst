@@ -1,12 +1,9 @@
 Parallelism and performance
 ===========================
 
-As of v0.0.4b1, mlx-sparse uses deliberate native CPU parallelism in the portable
-backend.  The important word is deliberate: MLX's CPU stream scheduler can run
-an operation, but it does not automatically split a sparse kernel's row,
-column, or nonzero loop across CPU cores.  The native backend therefore uses
-fixed-worker partitions only where the output ownership is clear or where a
-measured private-accumulator design is used.
+MLX's CPU stream scheduler runs sparse operations. Inside an operation,
+mlx-sparse can divide independent rows, columns or batches among workers.
+The default thread budget for forward sparse-dense products is adaptive.
 
 Use this section when you need to understand what runs in parallel, what still
 synchronizes on the host, and how to time sparse arrays fairly.

@@ -9,7 +9,7 @@
 #include <vector>
 
 #include "common/common.h"
-#include "common/cpu_parallel.h"
+#include "common/cpu_product.h"
 #include "mlx/allocator.h"
 #include "mlx/backend/cpu/encoder.h"
 #include "mlx/ops.h"
@@ -57,6 +57,8 @@ void csc_matmul_transpose_cpu_impl(const mx::array &data,
                                    mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
+  const int workers =
+      cpu_product_workers(data.size(), n_cols, rhs_cols, 1, n_cols);
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
   encoder.set_input_array(indices);
@@ -68,19 +70,25 @@ void csc_matmul_transpose_cpu_impl(const mx::array &data,
                     indices = mx::array::unsafe_weak_copy(indices),
                     indptr = mx::array::unsafe_weak_copy(indptr),
                     rhs = mx::array::unsafe_weak_copy(rhs),
-                    out = mx::array::unsafe_weak_copy(out), n_cols,
-                    rhs_cols]() mutable {
+                    out = mx::array::unsafe_weak_copy(out), n_cols, rhs_cols,
+                    workers]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indices_ptr = indices.data<I>();
     const auto *indptr_ptr = indptr.data<I>();
     const auto *rhs_ptr = rhs.data<T>();
     auto *out_ptr = out.data<T>();
-    auto compute_cols = [&](CpuRange range) {
+    // The stored index addresses a row of the dense operand, so that operand's
+    // own leading dimension is the bound.
+    const int n_rows = rhs.shape(0);
+    auto compute_cols = [&](int, int first, int last) {
       std::vector<typename Accumulator<T>::Type> acc(
           static_cast<size_t>(rhs_cols));
-      for (int col = range.begin; col < range.end; ++col) {
+      for (int col = first; col < last; ++col) {
         std::fill(acc.begin(), acc.end(), Accumulator<T>::zero());
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          if (!sparse_index_in_range(indices_ptr[p], n_rows)) {
+            continue;
+          }
           const auto rhs_offset =
               static_cast<size_t>(indices_ptr[p]) * rhs_cols;
           const T value = data_ptr[p];
@@ -97,18 +105,7 @@ void csc_matmul_transpose_cpu_impl(const mx::array &data,
       }
     };
 
-    const int workers = configured_cpu_worker_count();
-    if (workers <= 1 || n_cols <= 0) {
-      compute_cols({0, n_cols});
-      return;
-    }
-    const auto ranges =
-        cpu_ranges_for_compressed_segments(indptr_ptr, n_cols, workers);
-    if (ranges.size() <= 1) {
-      compute_cols({0, n_cols});
-      return;
-    }
-    parallel_for_cpu_ranges(ranges, compute_cols);
+    for_csr_product_rows(indptr_ptr, n_cols, 1, workers, compute_cols);
   });
 }
 
@@ -175,6 +172,7 @@ void CSCMatMulTranspose::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_output_array(out, 4);
   encoder.set_bytes(n_cols_, 5);
   encoder.set_bytes(rhs_cols_, 6);
+  encoder.set_bytes(n_rows_, 7);
   auto threads = std::max<size_t>(n_cols_ * rhs_cols_, 1);
   auto group = std::min(threads, kernel->maxTotalThreadsPerThreadgroup());
   encoder.dispatch_threads(MTL::Size(threads, 1, 1), MTL::Size(group, 1, 1));

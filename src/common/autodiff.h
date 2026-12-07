@@ -25,10 +25,23 @@ namespace mlx_sparse {
 
 namespace mx = mlx::core;
 
+inline mx::array sparse_index_mask(const mx::array &index, int bound,
+                                   mx::StreamOrDevice s) {
+  return mx::logical_and(
+      mx::greater_equal(index, mx::array(0, index.dtype()), s),
+      mx::less(index, mx::array(bound, index.dtype()), s), s);
+}
+
 inline mx::array sparse_vector_cotangent_gather(const mx::array &cotangent,
                                                 const mx::array &index,
                                                 mx::StreamOrDevice s) {
-  return mx::take(cotangent, index, s);
+  if (cotangent.size() == 0) {
+    return mx::zeros(index.shape(), cotangent.dtype(), s);
+  }
+  auto mask = sparse_index_mask(index, static_cast<int>(cotangent.size()), s);
+  auto safe_index = mx::where(mask, index, mx::zeros_like(index, s), s);
+  auto gathered = mx::take(cotangent, safe_index, s);
+  return mx::where(mask, gathered, mx::zeros_like(gathered, s), s);
 }
 
 inline mx::array sparse_dense_cotangent_gather(const mx::array &cotangent,
@@ -36,9 +49,24 @@ inline mx::array sparse_dense_cotangent_gather(const mx::array &cotangent,
                                                const mx::array &col, int n_cols,
                                                mx::StreamOrDevice s) {
   auto stream = mx::to_stream(s);
+  if (cotangent.size() == 0) {
+    return mx::zeros(row.shape(), cotangent.dtype(), stream);
+  }
   auto flat_cotangent = mx::flatten(cotangent, stream);
-  auto flat_index = row * n_cols + col;
-  return mx::take(flat_cotangent, flat_index, stream);
+  auto mask =
+      mx::logical_and(sparse_index_mask(row, cotangent.shape(0), stream),
+                      sparse_index_mask(col, n_cols, stream), stream);
+  auto safe_row =
+      mx::astype(mx::where(mask, row, mx::zeros_like(row, stream), stream),
+                 mx::int64, stream);
+  auto safe_col =
+      mx::astype(mx::where(mask, col, mx::zeros_like(col, stream), stream),
+                 mx::int64, stream);
+  auto flat_index =
+      mx::add(mx::multiply(safe_row, mx::array(n_cols, mx::int64), stream),
+              safe_col, stream);
+  auto gathered = mx::take(flat_cotangent, flat_index, stream);
+  return mx::where(mask, gathered, mx::zeros_like(gathered, stream), stream);
 }
 
 inline mx::array sparse_diagonal_cotangent_gather(
@@ -48,7 +76,7 @@ inline mx::array sparse_diagonal_cotangent_gather(
   if (diag_size <= 0) {
     return mx::zeros_like(data_like, stream);
   }
-  auto in_range = row < diag_size;
+  auto in_range = sparse_index_mask(row, diag_size, stream);
   auto on_diagonal = mx::equal(row, col, stream);
   auto mask = mx::logical_and(on_diagonal, in_range, stream);
   auto safe_row = mx::where(in_range, row, mx::zeros_like(row, stream), stream);
@@ -61,7 +89,7 @@ sparse_trace_cotangent_gather(const mx::array &cotangent, const mx::array &row,
                               const mx::array &col, const mx::array &data_like,
                               int diag_size, mx::StreamOrDevice s) {
   auto stream = mx::to_stream(s);
-  auto in_range = row < diag_size;
+  auto in_range = sparse_index_mask(row, diag_size, stream);
   auto on_diagonal = mx::equal(row, col, stream);
   auto mask = mx::logical_and(on_diagonal, in_range, stream);
   auto gathered = mx::full_like(data_like, cotangent, stream);

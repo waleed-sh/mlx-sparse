@@ -71,26 +71,34 @@ template <typename T> double norm_square(T value) {
 }
 
 template <typename T, typename I>
-void csc_col_norms_cpu_impl(const mx::array &data, const mx::array &indptr,
-                            mx::array &out, int n_cols, mx::Stream stream) {
+void csc_col_norms_cpu_impl(const mx::array &data, const mx::array &indices,
+                            const mx::array &indptr, mx::array &out, int n_cols,
+                            int n_rows, mx::Stream stream) {
   out.set_data(mx::allocator::malloc(out.nbytes()));
 
   auto &encoder = mx::cpu::get_command_encoder(stream);
   encoder.set_input_array(data);
+  encoder.set_input_array(indices);
   encoder.set_input_array(indptr);
   encoder.set_output_array(out);
 
   encoder.dispatch([data = mx::array::unsafe_weak_copy(data),
+                    indices = mx::array::unsafe_weak_copy(indices),
                     indptr = mx::array::unsafe_weak_copy(indptr),
-                    out = mx::array::unsafe_weak_copy(out), n_cols]() mutable {
+                    out = mx::array::unsafe_weak_copy(out), n_cols,
+                    n_rows]() mutable {
     const auto *data_ptr = data.data<T>();
     const auto *indptr_ptr = indptr.data<I>();
+    const auto *indices_ptr = indices.data<I>();
     auto *out_ptr = out.data<float>();
 
     auto compute_cols = [&](CpuRange range) {
       for (int col = range.begin; col < range.end; ++col) {
         double acc = 0.0;
         for (I p = indptr_ptr[col]; p < indptr_ptr[col + 1]; ++p) {
+          if (!sparse_index_in_range(indices_ptr[p], n_rows)) {
+            continue;
+          }
           acc += norm_square<T>(data_ptr[p]);
         }
         out_ptr[col] = static_cast<float>(std::sqrt(acc));
@@ -137,16 +145,17 @@ void validate_csc_reduction_inputs(const mx::array &data,
 void CSCColNorms::eval_cpu(const std::vector<mx::array> &inputs,
                            std::vector<mx::array> &outputs) {
   auto &data = inputs[0];
+  auto &indices = inputs[1];
   auto &indptr = inputs[2];
 
 #define DISPATCH_CSC_COL_NORMS(DTYPE, TYPE)                                    \
   if (data.dtype() == DTYPE) {                                                 \
     if (indptr.dtype() == mx::int32) {                                         \
-      csc_col_norms_cpu_impl<TYPE, int32_t>(data, indptr, outputs[0], n_cols_, \
-                                            stream());                         \
+      csc_col_norms_cpu_impl<TYPE, int32_t>(data, indices, indptr, outputs[0], \
+                                            n_cols_, n_rows_, stream());       \
     } else {                                                                   \
-      csc_col_norms_cpu_impl<TYPE, int64_t>(data, indptr, outputs[0], n_cols_, \
-                                            stream());                         \
+      csc_col_norms_cpu_impl<TYPE, int64_t>(data, indices, indptr, outputs[0], \
+                                            n_cols_, n_rows_, stream());       \
     }                                                                          \
     return;                                                                    \
   }
@@ -164,6 +173,7 @@ void CSCColNorms::eval_cpu(const std::vector<mx::array> &inputs,
 void CSCColNorms::eval_gpu(const std::vector<mx::array> &inputs,
                            std::vector<mx::array> &outputs) {
   auto &data = inputs[0];
+  auto &indices = inputs[1];
   auto &indptr = inputs[2];
   auto &out = outputs[0];
 
@@ -186,6 +196,8 @@ void CSCColNorms::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_input_array(indptr, 1);
   encoder.set_output_array(out, 2);
   encoder.set_bytes(n_cols_, 3);
+  encoder.set_input_array(indices, 4);
+  encoder.set_bytes(n_rows_, 5);
 
   if (use_vector_kernel) {
     const auto threadgroups = static_cast<size_t>(n_cols_);

@@ -20,7 +20,11 @@ template <typename I>
 [[kernel]] void csc_tocoo_col_kernel(device const I *indptr [[buffer(0)]],
                                      device I *col [[buffer(1)]],
                                      constant int &n_cols [[buffer(2)]],
+                                     constant int &nnz [[buffer(3)]],
                                      uint column [[thread_position_in_grid]]) {
+  for (I p = indptr[n_cols] + I(column); p < I(nnz); p += I(max(n_cols, 1))) {
+    col[p] = I(-1);
+  }
   if (column >= static_cast<uint>(n_cols)) {
     return;
   }
@@ -35,10 +39,12 @@ template [[host_name("csc_tocoo_col_int32")]] [[kernel]]
 void csc_tocoo_col_kernel<int>(device const int *indptr [[buffer(0)]],
                                device int *col [[buffer(1)]],
                                constant int &n_cols [[buffer(2)]],
+                               constant int &nnz [[buffer(3)]],
                                uint column [[thread_position_in_grid]]);
 
 template [[host_name("csc_tocoo_col_int64")]] [[kernel]]
 void csc_tocoo_col_kernel<long>(device const long *indptr [[buffer(0)]],
                                 device long *col [[buffer(1)]],
                                 constant int &n_cols [[buffer(2)]],
+                                constant int &nnz [[buffer(3)]],
                                 uint column [[thread_position_in_grid]]);

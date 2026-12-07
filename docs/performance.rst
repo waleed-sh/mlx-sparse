@@ -336,18 +336,17 @@ availability fallback, not a dtype-specific path in normal wheels.
 
 **CPU backends**
 
-The CPU backends use MLX's command encoder dispatch model. Fixed-shape
-CSR sparse-dense products now have native CPU tuning in the row-owned path,
-while other CPU kernels are still being optimized incrementally:
+The CPU backends use MLX's command encoder dispatch model. For fixed-shape
+CSR, COO and CSC sparse-dense products, the default CPU thread setting is
+adaptive. See :doc:`parallelism/execution_model` for the worker policy.
 
-* ``csr_matvec`` uses a short-row serial fast path and fixed-worker row
-  partitioning when ``MLX_SPARSE_CPU_THREADS`` resolves above one.
+* ``csr_matvec`` uses a short-row fast path. Parallel calls partition the
+  compressed row pointers by cumulative work.
 * ``csr_matmul`` and ``csr_batched_matmul`` specialize common RHS widths
   ``1``, ``2``, ``4``, ``8``, and ``16`` with stack accumulators to reduce
   per-row temporary traffic.
-* ``csr_batched_matvec`` uses fixed-worker batch-row partitions when more than
-  one CPU worker is configured.
-* ``coo_batched_matmul`` and ``csc_batched_matmul`` use fixed-worker
+* ``csr_batched_matvec`` partitions work across both batches and rows.
+* ``coo_batched_matmul`` and ``csc_batched_matmul`` use
   batch-owned partitions on CPU.  Batched matvec wrappers use the same native
   path with a single RHS column.
 * ``mx.vmap`` over COO/CSR/CSC sparse-dense products lowers to the same native
@@ -369,10 +368,9 @@ while other CPU kernels are still being optimized incrementally:
   structural paths use histogram/prefix/fill style assembly with private
   per-worker histograms or private write offsets for the parallel fill.  They
   do not share mutable destination counters between workers.
-* Non-batched COO/CSC forward dense products remain serial on CPU because they
-  scatter into shared dense output rows.  Parallelizing those paths requires a
-  measured race-free design such as output ownership or private accumulators,
-  unsynchronized scatter writes are not used.
+* Non-batched COO and CSC products use disjoint output row ranges when their
+  structure permits efficient partitioning. Serial scatter handles the other
+  layouts.
 * Axis-mismatched compressed reductions and transpose products are treated as
   scatter-style kernels.  CSR transpose products and axis-mismatched COO/CSC
   reductions use private per-worker accumulators with a deterministic final
@@ -408,8 +406,10 @@ while other CPU kernels are still being optimized incrementally:
   factorization record is still one fused kernel because the production host
   routines combine symbolic structure discovery, numeric row updates, and CSR
   materialization.
-* The worker count is the configured runtime value. It is not changed
-  heuristically from matrix shape, density, or nnz.
+* For sparse-dense products, an integer worker setting requests a fixed
+  partition count within the available output work. The sparse-sparse
+  product family has its own ``SPGEMM_THREADS`` setting. An automatic budget
+  also adapts to a stored sparse column operand.
 * No architecture-specific SIMD intrinsics are required in the default build,
   the CPU changes in v0.0.4b1 prefer cache-friendly loop layout, row/column
   ownership, and compiler auto-vectorization.

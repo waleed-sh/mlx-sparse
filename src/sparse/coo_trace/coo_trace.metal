@@ -19,8 +19,7 @@ template <typename T, typename I>
   typename sparse_accumulator<T>::type acc = sparse_accumulator<T>::zero();
   for (int p = static_cast<int>(lane); p < nnz;
        p += static_cast<int>(k_coo_trace_threads)) {
-    const int r = static_cast<int>(row[p]);
-    if (r == static_cast<int>(col[p]) && r >= 0 && r < diag_size) {
+    if (row[p] == col[p] && sparse_index_in_range(row[p], diag_size)) {
       acc += typename sparse_accumulator<T>::type(data[p]);
     }
   }
@@ -73,8 +72,7 @@ template <typename T, typename I>
   typename sparse_accumulator<T>::type acc = sparse_accumulator<T>::zero();
   for (int p = block_start + static_cast<int>(lane); p < block_end;
        p += static_cast<int>(k_coo_trace_threads)) {
-    const int r = static_cast<int>(row[p]);
-    if (r == static_cast<int>(col[p]) && r >= 0 && r < diag_size) {
+    if (row[p] == col[p] && sparse_index_in_range(row[p], diag_size)) {
       acc += typename sparse_accumulator<T>::type(data[p]);
     }
   }

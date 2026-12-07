@@ -19,7 +19,7 @@ template <typename T, typename I>
     device const T *data [[buffer(0)]], device const I *indices [[buffer(1)]],
     device const I *indptr [[buffer(2)]], device const T *x [[buffer(3)]],
     device T *out [[buffer(4)]], constant int &n_cols [[buffer(5)]],
-    uint col [[thread_position_in_grid]]) {
+    constant int &n_rows [[buffer(6)]], uint col [[thread_position_in_grid]]) {
   if (static_cast<int>(col) >= n_cols) {
     return;
   }
@@ -28,6 +28,9 @@ template <typename T, typename I>
   const I start = indptr[col];
   const I end = indptr[col + 1];
   for (I p = start; p < end; ++p) {
+    if (!sparse_index_in_range(indices[p], n_rows)) {
+      continue;
+    }
     acc += sparse_multiply<T>(data[p], x[indices[p]]);
   }
   out[col] = sparse_accumulator<T>::cast(acc);
@@ -35,9 +38,9 @@ template <typename T, typename I>
 
 #define INSTANTIATE_CSC_MATVEC_T(NAME, T, I)                                   \
   template [[host_name("csc_matvec_transpose_" #NAME)]] [[kernel]] void        \
-  csc_matvec_transpose_kernel<T, I>(device const T *, device const I *,        \
-                                    device const I *, device const T *,        \
-                                    device T *, constant int &, uint)
+  csc_matvec_transpose_kernel<T, I>(                                           \
+      device const T *, device const I *, device const I *, device const T *,  \
+      device T *, constant int &, constant int &, uint)
 
 INSTANTIATE_CSC_MATVEC_T(float32_int32, float, int);
 INSTANTIATE_CSC_MATVEC_T(float32_int64, float, long);
@@ -55,6 +58,7 @@ template <typename T, typename I>
     device const T *data [[buffer(0)]], device const I *indices [[buffer(1)]],
     device const I *indptr [[buffer(2)]], device const T *x [[buffer(3)]],
     device T *out [[buffer(4)]], constant int &n_cols [[buffer(5)]],
+    constant int &n_rows [[buffer(6)]],
     uint2 group_id [[threadgroup_position_in_grid]],
     uint2 group_count [[threadgroups_per_grid]],
     uint lane [[thread_index_in_threadgroup]],
@@ -72,6 +76,9 @@ template <typename T, typename I>
   const I start = indptr[col];
   const I end = indptr[col + 1];
   for (I p = start + static_cast<I>(lane); p < end; p += 128) {
+    if (!sparse_index_in_range(indices[p], n_rows)) {
+      continue;
+    }
     acc += sparse_multiply<T>(data[p], x[indices[p]]);
   }
   const auto sum = sparse_cooperative_sum_128(acc, partial, simd_lane,
@@ -86,7 +93,8 @@ template <typename T, typename I>
   template [[host_name("csc_matvec_transpose_vector_" #NAME)]] [[kernel]]      \
   void csc_matvec_transpose_vector_kernel<T, I>(                               \
       device const T *, device const I *, device const I *, device const T *,  \
-      device T *, constant int &, uint2, uint2, uint, uint, uint, uint)
+      device T *, constant int &, constant int &, uint2, uint2, uint, uint,    \
+      uint, uint)
 
 INSTANTIATE_CSC_MATVEC_T_VECTOR(float32_int32, float, int);
 INSTANTIATE_CSC_MATVEC_T_VECTOR(float32_int64, float, long);

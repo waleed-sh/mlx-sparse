@@ -36,8 +36,8 @@ template <typename T, typename I>
   }
 
   for (I p = indptr[col]; p < indptr[col + 1]; ++p) {
-    const int row = static_cast<int>(indices[p]);
-    if (row >= 0 && row < n_rows) {
+    if (sparse_index_in_range(indices[p], n_rows)) {
+      const int row = static_cast<int>(indices[p]);
       const int offset = row * n_cols + static_cast<int>(col);
       out[offset] = sparse_add_storage<T>(out[offset], data[p]);
     }

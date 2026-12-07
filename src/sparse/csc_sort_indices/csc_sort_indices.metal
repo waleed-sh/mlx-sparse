@@ -28,6 +28,12 @@ template <typename T, typename I>
     return;
   }
 
+  if (static_cast<I>(tid) >= indptr[n_indptr - 1]) {
+    out_data[tid] = T(0);
+    out_indices[tid] = I(0);
+    return;
+  }
+
   int col = 0;
   for (int c = 0; c + 1 < n_indptr; ++c) {
     if (static_cast<I>(tid) >= indptr[c] &&

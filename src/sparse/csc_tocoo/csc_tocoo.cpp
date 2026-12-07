@@ -67,6 +67,7 @@ void csc_tocoo_col_cpu_impl(const mx::array &indptr, mx::array &col, int n_cols,
                     col = mx::array::unsafe_weak_copy(col), n_cols]() mutable {
     const auto *indptr_ptr = indptr.data<I>();
     auto *col_ptr = col.data<I>();
+    std::fill(col_ptr + indptr_ptr[n_cols], col_ptr + col.size(), I{-1});
 
     auto fill_cols = [&](CpuRange range) {
       for (int c = range.begin; c < range.end; ++c) {
@@ -121,6 +122,7 @@ void CSCToCOOCol::eval_gpu(const std::vector<mx::array> &inputs,
   encoder.set_input_array(indptr, 0);
   encoder.set_output_array(col, 1);
   encoder.set_bytes(n_cols_, 2);
+  encoder.set_bytes(static_cast<int>(col.size()), 3);
   const auto threads = std::max<size_t>(static_cast<size_t>(n_cols_), 1);
   auto group = std::min(threads, kernel->maxTotalThreadsPerThreadgroup());
   encoder.dispatch_threads(MTL::Size(threads, 1, 1), MTL::Size(group, 1, 1));

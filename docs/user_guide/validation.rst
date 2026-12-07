@@ -168,9 +168,81 @@ normalizes the shape. Use the corresponding constructor function when buffer
 validation is required.
 
 Native operations do not re-run full validation. They check ranks, shapes, and
-dtypes at the C++ level, but they do not scan index bounds or verify indptr
-monotonicity on every call. Callers must supply valid buffers and truthful
-format declarations.
+dtypes at the C++ level. The index guards described below run inside the
+operation, without a separate scan or host synchronization. They do not
+verify pointer monotonicity. Callers must supply valid pointer arrays and
+truthful format declarations.
+
+.. _invalid-index-guards:
+
+Out-of-range indices
+--------------------
+
+Full validation rejects negative indices and indices greater than or equal
+to the corresponding dimension. Sparse coordinates do not use Python's
+negative indexing convention. Both coordinates of a COO entry must be in
+range, even when an operation reduces along only one axis.
+
+For unchecked inputs, CPU and Metal kernels discard out-of-range entries in
+dense materialization, dense and sparse matrix products, batched products,
+transpose products, sums, norms, diagonals, traces, and conversions between
+COO, CSR, and CSC. Comparisons use the original index dtype. An ``int64``
+value such as ``2**32 + 1`` cannot become column ``1`` through narrowing.
+
+Discarding an entry skips its arithmetic as well as its memory access. Its
+value contributes nothing, including when it is NaN or Inf. Where native value
+differentiation is supported, gradients are zero for discarded entries and
+for unused conversion slots.
+Valid entries retain their ordinary floating-point behavior. These guards
+also apply to the Python fallback where the operation is supported.
+
+.. warning::
+
+   Index guards are not a substitute for input validation. They do not
+   protect malformed CSR or CSC pointer arrays, mismatched buffer lengths,
+   false format declarations, or invalid solver inputs. A decreasing pointer,
+   a negative pointer, or a pointer past the data buffer can still cause an
+   invalid memory access. Use ``validate="full"`` before accepting buffers
+   from an untrusted source or passing them to a solver.
+
+Conversion storage
+~~~~~~~~~~~~~~~~~~
+
+Raw format conversions keep the input buffer capacity so that their output
+shapes remain known before device execution. If invalid entries are discarded,
+``indptr[-1]`` records the number of surviving entries. The remaining data and
+index slots are zero-filled and lie outside every compressed segment.
+Subsequent conversions use the pointer-defined prefix. They never reinterpret
+the unused slots as matrix entries. Conversion back to COO marks the unused
+major coordinates with ``-1`` so that COO operations also discard them.
+
+``nnz`` continues to report the stored buffer length, including unused slots
+in this exceptional case. Full validation retains its strict endpoint rule
+and rejects these raw, padded buffers. To obtain compact buffers, use
+``tocsr(canonical=True)`` or ``tocsc(canonical=True)`` when converting, or call
+``sum_duplicates()`` on a compressed conversion result. Compaction also
+combines duplicate coordinates and can synchronize device execution because
+the output length depends on the data. Valid input conversions retain their
+existing buffer lengths and do not need compaction.
+
+Design references
+~~~~~~~~~~~~~~~~~
+
+`SciPy's check_format
+<https://docs.scipy.org/doc/scipy/reference/generated/scipy.sparse.csr_matrix.check_format.html>`_
+separates basic structural checks from full index validation.
+`PyTorch's sparse invariant checks
+<https://docs.pytorch.org/docs/main/generated/torch.sparse.check_sparse_tensor_invariants.html>`_
+are also explicit and disabled by default. Neither interface makes malformed
+input a valid sparse matrix.
+
+`JAX's BCSR implementation
+<https://github.com/jax-ml/jax/blob/main/jax/experimental/sparse/bcsr.py>`_
+uses fixed storage capacity for compiled execution and excludes entries beyond
+the pointer-defined prefix. mlx-sparse uses that principle for raw conversion
+outputs while retaining its existing strict validation contract. Per-entry
+guards remain in the native kernels so device-resident products do not need a
+host validation pass on each call.
 
 Typical workflow
 ----------------
@@ -192,7 +264,9 @@ For matrices transferred from a device computation or from another framework:
 
 .. warning::
 
-   Using ``validate="metadata"`` or disabled validation with incorrect index
-   values, such as ``indptr`` that does not start at 0 or out-of-bounds indices,
-   may cause crashes or silently wrong results in native operations. Use these
-   modes only when the buffer producer guarantees valid index values.
+   Metadata validation and disabled validation rely on the buffer producer
+   to supply valid sparse structure. Malformed pointer arrays can cause crashes
+   or silently wrong results. The :ref:`invalid-index-guards` described above
+   protect the listed operations from invalid coordinates. They do not verify
+   the complete sparse format or establish that a matrix is suitable for a
+   solver.

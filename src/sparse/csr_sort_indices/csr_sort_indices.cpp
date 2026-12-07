@@ -79,6 +79,10 @@ void csr_sort_indices_cpu_impl(const mx::array &data, const mx::array &indices,
         auto *out_data_ptr = out_data.data<T>();
         auto *out_indices_ptr = out_indices.data<I>();
         auto *out_indptr_ptr = out_indptr.data<I>();
+        const auto active = indptr_ptr[indptr.size() - 1];
+        std::fill(out_data_ptr + active, out_data_ptr + out_data.size(), T(0));
+        std::fill(out_indices_ptr + active,
+                  out_indices_ptr + out_indices.size(), I{0});
 
         std::copy(indptr_ptr, indptr_ptr + indptr.size(), out_indptr_ptr);
 

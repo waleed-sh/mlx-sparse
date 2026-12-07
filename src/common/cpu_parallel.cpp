@@ -13,12 +13,19 @@
 // limitations under the License.
 
 #include "common/cpu_parallel.h"
+#include "common/cpu_product.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
 #include <limits>
+#include <mutex>
 #include <string>
+
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#include <sys/sysctl.h>
+#endif
 
 #if defined(__linux__)
 #include <sched.h>
@@ -90,9 +97,24 @@ int affinity_worker_count() {
 }
 
 int hardware_worker_count() {
-  const auto count = static_cast<int>(std::thread::hardware_concurrency());
+  static const auto count =
+      static_cast<int>(std::thread::hardware_concurrency());
   return count > 0 ? count : 1;
 }
+
+#if defined(__APPLE__)
+int performance_core_count() {
+  static const int cores = [] {
+    int value = 0;
+    size_t bytes = sizeof(value);
+    return sysctlbyname("hw.perflevel0.logicalcpu", &value, &bytes, nullptr,
+                        0) == 0
+               ? value
+               : 0;
+  }();
+  return cores;
+}
+#endif
 
 int auto_worker_count() {
   if (const int count = parse_positive_int(std::getenv("OMP_NUM_THREADS"));
@@ -111,15 +133,17 @@ int auto_worker_count() {
   return hardware_worker_count();
 }
 
-int resolved_cpu_worker_count() {
+int explicit_cpu_worker_count() {
   const char *raw = std::getenv(kCpuThreadsEnv);
   if (raw == nullptr || *raw == '\0') {
     raw = std::getenv(kCpuThreadsAliasEnv);
   }
-  if (const int count = parse_positive_int(raw); count > 0) {
-    return count;
-  }
-  return auto_worker_count();
+  return parse_positive_int(raw);
+}
+
+int resolved_cpu_worker_count() {
+  const int count = explicit_cpu_worker_count();
+  return count > 0 ? count : auto_worker_count();
 }
 
 } // namespace
@@ -133,6 +157,65 @@ bool solver_parallel_enabled() {
 }
 
 int configured_cpu_worker_count() { return resolved_cpu_worker_count(); }
+
+int cpu_product_workers(size_t nnz, int64_t segments, int width, int batches,
+                        int64_t independent) {
+  if (independent <= 1 || width == 0 || batches == 0) {
+    return 1;
+  }
+  if (const int fixed = explicit_cpu_worker_count(); fixed > 0) {
+    return static_cast<int>(std::min<int64_t>(independent, fixed));
+  }
+  // Dense RHS lanes reuse each sparse value and index. Charge for the
+  // gather and output row, then increase work more slowly with lane count.
+#if defined(__APPLE__)
+  constexpr double grain = 16000;
+#else
+  constexpr double grain = 64000; // The portable executor starts OS threads.
+#endif
+  const double work = (static_cast<double>(nnz) + 2.0 * segments) *
+                      (1.0 + (width - 1) * 0.25) * batches;
+  if (work < 2 * grain) {
+    return 1;
+  }
+  auto budget = std::min<int64_t>(independent, auto_worker_count());
+#if defined(__APPLE__)
+  const int fast = performance_core_count();
+  if (fast > 0 && fast < budget) {
+    // A short kernel is often limited by the last efficiency-core partition.
+    // Amortize those extra workers over substantially larger slices.
+    budget = std::min<double>(
+        budget, fast + std::max(0.0, work - fast * 64000.0) / 96000.0);
+  }
+#endif
+  return static_cast<int>(std::min<double>(budget, work / grain));
+}
+
+void run_cpu_product_tasks(int count, const std::function<void(int)> &fn) {
+#if defined(__APPLE__)
+  // The synchronous apply borrows workers from the system pool. C++
+  // exceptions must stay inside the callback until every range has finished.
+  std::once_flag once;
+  std::exception_ptr error;
+  auto invoke = [&](size_t part) noexcept {
+    try {
+      fn(static_cast<int>(part));
+    } catch (...) {
+      std::call_once(once, [&] { error = std::current_exception(); });
+    }
+  };
+  dispatch_apply_f(static_cast<size_t>(count), DISPATCH_APPLY_AUTO, &invoke,
+                   [](void *ctx, size_t part) {
+                     (*static_cast<decltype(invoke) *>(ctx))(part);
+                   });
+  if (error) {
+    std::rethrow_exception(error);
+  }
+#else
+  parallel_for_cpu_ranges(equal_cpu_ranges(count, count),
+                          [&](CpuRange range) { fn(range.begin); });
+#endif
+}
 
 int configured_spgemm_worker_count() {
   if (!spgemm_parallel_enabled()) {
@@ -155,6 +238,32 @@ int configured_spgemm_worker_count() {
     return count;
   }
   return resolved_cpu_worker_count();
+}
+
+int sparse_vector_product_workers(size_t matrix_nnz, size_t vector_nnz,
+                                  int vector_length, int independent) {
+  const int budget = configured_spgemm_worker_count();
+  const char *family = std::getenv(kSpgemmThreadsEnv);
+  if (budget <= 1 || parse_positive_int(family) > 0) {
+    return budget;
+  }
+  if (explicit_cpu_worker_count() > 0 && lower_ascii(family) != "auto") {
+    return budget;
+  }
+  if (independent <= 1 || vector_length == 0) {
+    return 1;
+  }
+  // Only entries in active vector rows contribute. Host SpGEMM also scans
+  // output owners to size and merge its partitions. Charge that cost before
+  // starting workers, especially for tall matrices and sparse frontiers.
+  const double products =
+      static_cast<double>(matrix_nnz) * vector_nnz / vector_length;
+  if (products < std::max(80000.0, 24.0 * independent)) {
+    return 1;
+  }
+  return static_cast<int>(
+      std::clamp(products / 20000.0, 1.0,
+                 static_cast<double>(std::min(budget, independent))));
 }
 
 int configured_solver_worker_count() {
