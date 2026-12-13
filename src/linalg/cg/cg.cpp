@@ -47,9 +47,10 @@ inline bool finite_float(float value) { return std::isfinite(value); }
 class CSRCG : public mx::Primitive {
 public:
   CSRCG(mx::Stream stream, int n_rows, int n_cols, float rtol, float atol,
-        int maxiter)
+        int maxiter, bool multi_group, int begin, int end)
       : Primitive(stream), n_rows_(n_rows), n_cols_(n_cols), rtol_(rtol),
-        atol_(atol), maxiter_(maxiter) {}
+        atol_(atol), maxiter_(maxiter), multi_group_(multi_group),
+        begin_(begin), end_(end) {}
 
   void eval_cpu(const std::vector<mx::array> &inputs,
                 std::vector<mx::array> &outputs) override;
@@ -61,7 +62,9 @@ public:
   bool is_equivalent(const mx::Primitive &other) const override {
     const auto &rhs = static_cast<const CSRCG &>(other);
     return n_rows_ == rhs.n_rows_ && n_cols_ == rhs.n_cols_ &&
-           rtol_ == rhs.rtol_ && atol_ == rhs.atol_ && maxiter_ == rhs.maxiter_;
+           rtol_ == rhs.rtol_ && atol_ == rhs.atol_ &&
+           maxiter_ == rhs.maxiter_ && multi_group_ == rhs.multi_group_ &&
+           begin_ == rhs.begin_ && end_ == rhs.end_;
   }
 
 private:
@@ -70,6 +73,8 @@ private:
   float rtol_;
   float atol_;
   int maxiter_;
+  bool multi_group_;
+  int begin_, end_;
 };
 
 template <typename I>
@@ -293,17 +298,115 @@ void CSRCG::eval_gpu(const std::vector<mx::array> &inputs,
   auto &residual = outputs[2];
   auto &iterations = outputs[3];
 
-  x.set_data(mx::allocator::malloc(x.nbytes()));
+  // Only private outputs of the preceding batch may be donated. The caller's
+  // original guess is never mutated, even if it happens to be unaliased.
+  const bool reuse = begin_ > 0 && inputs[4].is_donatable() &&
+                     inputs[5].is_donatable() && inputs[6].is_donatable();
+  if (reuse) {
+    x.copy_shared_buffer(inputs[4]);
+  } else {
+    x.set_data(mx::allocator::malloc(x.nbytes()));
+  }
   info.set_data(mx::allocator::malloc(info.nbytes()));
   residual.set_data(mx::allocator::malloc(residual.nbytes()));
   iterations.set_data(mx::allocator::malloc(iterations.nbytes()));
-  mx::array work(
-      mx::allocator::malloc(static_cast<size_t>(3 * n_rows_) * sizeof(float)),
-      mx::Shape{3 * n_rows_}, mx::float32);
+  mx::array work =
+      reuse ? inputs[5]
+            : mx::array(mx::allocator::malloc(3 * static_cast<size_t>(n_rows_) *
+                                              sizeof(float)),
+                        mx::Shape{3, n_rows_}, mx::float32);
 
   auto &s = stream();
   auto &device = mx::metal::device(s.device);
   auto *lib = device.get_library("mlx_sparse", current_binary_dir());
+  if (multi_group_) {
+    auto *vectors = device.get_kernel(
+        sparse_kernel_name("csr_cg_vectors", data.dtype(), indices.dtype()),
+        lib);
+    auto *reduce = device.get_kernel("csr_cg_reduce", lib);
+    auto *finish = device.get_kernel("csr_cg_finish", lib);
+    auto &encoder = mx::metal::get_command_encoder(s);
+
+    constexpr int width = kSolverThreads;
+    const int groups = (n_rows_ - 1) / width + 1;
+    const MTL::Size block(width, 1, 1);
+    // Six 32-bit fields in CGState and one float2 partial per group.
+    mx::array state = reuse
+                          ? inputs[6]
+                          : mx::array(mx::allocator::malloc(6 * sizeof(float)),
+                                      mx::Shape{6}, mx::float32);
+    mx::array partial(mx::allocator::malloc(2 * groups * sizeof(float)),
+                      mx::Shape{groups, 2}, mx::float32);
+
+    // The barrier orders partial buffer reuse even on concurrent encoders.
+    auto stage = [&](int phase) {
+      encoder.set_compute_pipeline_state(vectors);
+      encoder.set_input_array(data, 0);
+      encoder.set_input_array(indices, 1);
+      encoder.set_input_array(indptr, 2);
+      encoder.set_input_array(b, 3);
+      encoder.set_input_array(x0, 4);
+      encoder.set_output_array(x, 5);
+      encoder.set_output_array(work, 6);
+      encoder.set_input_array(state, 7);
+      encoder.set_output_array(partial, 8);
+      encoder.set_bytes(n_rows_, 9);
+      encoder.set_bytes(phase, 10);
+      encoder.dispatch_threadgroups(MTL::Size(groups, 1, 1), block);
+      encoder.barrier();
+      if (phase == 3) {
+        return;
+      }
+      encoder.set_compute_pipeline_state(reduce);
+      encoder.set_output_array(state, 0);
+      encoder.set_input_array(partial, 1);
+      encoder.set_bytes(groups, 2);
+      encoder.set_bytes(phase, 3);
+      encoder.set_bytes(maxiter_, 4);
+      encoder.set_bytes(rtol_, 5);
+      encoder.set_bytes(atol_, 6);
+      encoder.dispatch_threadgroups(MTL::Size(1, 1, 1), block);
+      encoder.barrier();
+    };
+    if (begin_ == 0) {
+      stage(0); // r = p = b - A x0
+    } else if (!reuse) {
+      // Preserve immutable inputs if MLX still holds a reference to a buffer.
+      encoder.set_compute_pipeline_state(
+          device.get_kernel("csr_cg_resume", lib));
+      encoder.set_input_array(inputs[4], 0);
+      encoder.set_input_array(inputs[5], 1);
+      encoder.set_input_array(inputs[6], 2);
+      encoder.set_output_array(x, 3);
+      encoder.set_output_array(work, 4);
+      encoder.set_output_array(state, 5);
+      encoder.set_bytes(n_rows_, 6);
+      encoder.dispatch_threadgroups(MTL::Size(groups, 1, 1), block);
+      encoder.barrier();
+    }
+    for (int i = begin_; i < end_; ++i) {
+      stage(1); // Ap and alpha
+      stage(2); // x, r and beta
+      if (i + 1 < maxiter_) {
+        stage(3); // p
+      }
+    }
+    encoder.set_compute_pipeline_state(finish);
+    encoder.set_input_array(state, 0);
+    encoder.set_output_array(info, 1);
+    encoder.set_output_array(residual, 2);
+    encoder.set_output_array(iterations, 3);
+    encoder.dispatch_threads(MTL::Size(1, 1, 1), MTL::Size(1, 1, 1));
+    if (end_ < maxiter_) {
+      outputs[4].copy_shared_buffer(work);
+      outputs[5].copy_shared_buffer(state);
+    } else {
+      encoder.add_temporary(std::move(work));
+      encoder.add_temporary(std::move(state));
+    }
+    encoder.add_temporary(std::move(partial));
+    return;
+  }
   auto kernel_name =
       sparse_kernel_name("csr_cg", data.dtype(), indices.dtype());
   auto *kernel = device.get_kernel(kernel_name, lib);
@@ -338,7 +441,8 @@ void CSRCG::eval_gpu(const std::vector<mx::array> &, std::vector<mx::array> &) {
 std::tuple<mx::array, mx::array, mx::array, mx::array>
 csr_cg(const mx::array &data, const mx::array &indices, const mx::array &indptr,
        const mx::array &b, const mx::array &x0, int n_rows, int n_cols,
-       float rtol, float atol, int maxiter, mx::StreamOrDevice s) {
+       float rtol, float atol, int maxiter, mx::StreamOrDevice s,
+       bool multi_group, int batch_size) {
   if (n_rows <= 0 || n_cols <= 0 || n_rows != n_cols) {
     throw std::invalid_argument("csr_cg requires a non-empty square matrix.");
   }
@@ -363,19 +467,53 @@ csr_cg(const mx::array &data, const mx::array &indices, const mx::array &indptr,
   }
 
   auto stream = mx::to_stream(s);
+  if (multi_group && stream.device.type != mx::Device::gpu) {
+    throw std::invalid_argument("csr_cg multi_group requires a GPU stream.");
+  }
+  if (multi_group && maxiter > 4096) {
+    throw std::invalid_argument("csr_cg multi_group requires maxiter <= 4096.");
+  }
+  if (batch_size < 0 || batch_size > 4096 || (batch_size && !multi_group)) {
+    throw std::invalid_argument(
+        "csr_cg batch_size must be 0 or in [1, 4096] with multi_group.");
+  }
   auto data_contig = mx::contiguous(data, false, stream);
   auto indices_contig = mx::contiguous(indices, false, stream);
   auto indptr_contig = mx::contiguous(indptr, false, stream);
   auto b_contig = mx::contiguous(b, false, stream);
   auto x0_contig = mx::contiguous(x0, false, stream);
 
-  auto primitive =
-      std::make_shared<CSRCG>(stream, n_rows, n_cols, rtol, atol, maxiter);
-  auto outputs = mx::array::make_arrays(
-      {mx::Shape{n_rows}, mx::Shape{}, mx::Shape{}, mx::Shape{}},
-      {mx::float32, mx::int32, mx::float32, mx::int32}, primitive,
-      {data_contig, indices_contig, indptr_contig, b_contig, x0_contig});
-  return {outputs[0], outputs[1], outputs[2], outputs[3]};
+  std::vector<mx::array> outputs;
+  int begin = 0;
+  while (true) {
+    const int end =
+        batch_size ? std::min(begin + batch_size, maxiter) : maxiter;
+    auto primitive = std::make_shared<CSRCG>(stream, n_rows, n_cols, rtol, atol,
+                                             maxiter, multi_group, begin, end);
+    std::vector<mx::Shape> shapes{{n_rows}, {}, {}, {}};
+    std::vector<mx::Dtype> dtypes{mx::float32, mx::int32, mx::float32,
+                                  mx::int32};
+    if (end < maxiter) {
+      shapes.push_back({3, n_rows});
+      shapes.push_back({6});
+      dtypes.insert(dtypes.end(), 2, mx::float32);
+    }
+    {
+      std::vector<mx::array> inputs{data_contig, indices_contig, indptr_contig,
+                                    b_contig, begin ? outputs[0] : x0_contig};
+      if (begin) {
+        inputs.push_back(outputs[4]);
+        inputs.push_back(outputs[5]);
+      }
+      outputs =
+          mx::array::make_arrays(std::move(shapes), dtypes, primitive, inputs);
+    }
+    // Poll only between batches, outside eval_gpu. Leave the last batch lazy.
+    if (end == maxiter || outputs[1].item<int>() <= 0) {
+      return {outputs[0], outputs[1], outputs[2], outputs[3]};
+    }
+    begin = end;
+  }
 }
 
 } // namespace mlx_sparse

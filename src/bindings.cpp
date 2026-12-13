@@ -1137,12 +1137,14 @@ NB_MODULE(_ext, m) {
          const mlx_sparse::mx::array &indices,
          const mlx_sparse::mx::array &indptr, const mlx_sparse::mx::array &b,
          const mlx_sparse::mx::array &x0, int n_rows, int n_cols, float rtol,
-         float atol, int maxiter) {
+         float atol, int maxiter, bool multi_group, int batch_size) {
         return mlx_sparse::csr_cg(data, indices, indptr, b, x0, n_rows, n_cols,
-                                  rtol, atol, maxiter);
+                                  rtol, atol, maxiter, {}, multi_group,
+                                  batch_size);
       },
       "data"_a, "indices"_a, "indptr"_a, "b"_a, "x0"_a, "n_rows"_a, "n_cols"_a,
-      "rtol"_a, "atol"_a, "maxiter"_a,
+      "rtol"_a, "atol"_a, "maxiter"_a, "multi_group"_a = false,
+      "batch_size"_a = 0,
       "Solve a float32 SPD CSR system with conjugate gradients.");
 
   m.def(

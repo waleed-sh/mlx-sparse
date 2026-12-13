@@ -891,6 +891,8 @@ def csr_cg(
     rtol: float,
     atol: float,
     maxiter: int,
+    multi_group: bool = False,
+    batch_size: int = 0,
 ):
     ext = extension()
     if ext is None:
@@ -906,6 +908,8 @@ def csr_cg(
         float(rtol),
         float(atol),
         int(maxiter),
+        multi_group=multi_group,
+        batch_size=batch_size,
     )
 
 

@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from operator import index
+
 import mlx.core as mx
 
 import mlx_sparse._native as _native
@@ -79,6 +81,8 @@ def cg(
     M=None,
     callback=None,
     return_info: bool = False,
+    multi_group: bool = False,
+    batch_size: int = 0,
 ):
     """Solve a sparse SPD linear system with the conjugate gradient method.
 
@@ -123,6 +127,13 @@ def cg(
             and vector updates.  Fully matrix-free ``LinearOperator`` inputs
             accept arbitrary inverse-apply objects and callables through a
             slower host fallback.
+        multi_group: Opt into experimental multi-threadgroup Metal CG for
+            sparse inputs with no preconditioner. Set an explicit iteration
+            budget from 0 to 4096.
+        batch_size: When positive, encode up to this many iterations at a
+            time and read status between batches, preserving the CG state.
+            Requires multi_group=True. Zero encodes the entire budget.
+            Smaller batches can reduce wasted work but add host waits.
         callback: Optional callable invoked once after the native solve
             completes.  Native CPU/Metal Krylov loops do not call Python inside
             each iteration; using a callback synchronizes only the final
@@ -169,6 +180,32 @@ def cg(
             print(info)  # 0 means converged
     """
 
+    if not isinstance(multi_group, bool):
+        raise TypeError("multi_group must be a bool.")
+    if isinstance(batch_size, bool):
+        raise TypeError("batch_size must be an integer.")
+    batch_size = index(batch_size)
+    if not 0 <= batch_size <= 4096:
+        raise ValueError("batch_size must be in [0, 4096].")
+    if batch_size and not multi_group:
+        raise ValueError("batch_size requires multi_group=True.")
+    if multi_group:
+        if M is not None or _is_mf(A):
+            raise ValueError(
+                "multi_group requires an explicit sparse matrix and M=None."
+            )
+        if maxiter is not None:
+            if isinstance(maxiter, bool):
+                raise TypeError("multi_group maxiter must be an integer.")
+            maxiter = index(maxiter)
+        if maxiter is None or not 0 <= maxiter <= 4096:
+            raise ValueError("multi_group requires explicit maxiter in [0, 4096].")
+        if mx.default_device().type != mx.gpu:
+            raise ValueError("multi_group requires a Metal GPU.")
+        rtol = _finite_scalar("rtol", rtol)
+        atol = _finite_scalar("atol", atol)
+        if min(rtol, atol) < 0:
+            raise ValueError("multi_group tolerances must be non-negative.")
     if _is_mf(A):
         rhs, guess, maxiter_value = _mf_inputs(A, b, x0, maxiter)
         pc, preconditioner_kind = _mf_pc(M, shape=A.shape)
@@ -311,6 +348,8 @@ def cg(
         rtol=float(rtol),
         atol=float(atol),
         maxiter=maxiter_value,
+        multi_group=multi_group,
+        batch_size=batch_size,
     )
     return _finish(
         x,

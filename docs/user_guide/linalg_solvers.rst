@@ -324,3 +324,37 @@ native kernels.
 ``diagonal``/``jacobi`` preconditioners. This is stricter than GMRES because
 preconditioned MINRES requires a symmetric positive-definite preconditioner.
 ``minres(..., shift=s)`` solves ``(A - s I) x = b``.
+
+
+Experimental multi-threadgroup CG
+----------------------------------
+
+For explicit sparse SPD inputs on Metal, try the unpreconditioned solver
+with an explicit iteration budget. This opt-in path supports int32 and int64
+CSR indices. Input normalization follows the usual sparse CG path.
+
+.. code-block:: python
+
+   x, info = linalg.cg(A, b, multi_group=True, maxiter=384,
+                       rtol=5e-7, return_info=True)
+
+Each group processes up to 256 rows and produces partial sums. A second
+dispatch reduces those sums before dependent vector updates. Set an integer
+budget between 0 and 4096. With the default batch_size of zero, multi-group
+CG encodes the entire budget in advance. Converged iterations skip arithmetic
+but still incur dispatch overhead.
+
+With a generous budget, try stopping submission between batches:
+
+.. code-block:: python
+
+   x, info = linalg.cg(A, b, multi_group=True, batch_size=64, maxiter=512,
+                       rtol=5e-7, return_info=True)
+
+A positive batch size (1 to 4096) requires multi_group=True. Each batch
+continues the same recurrence. The host reads status between batches,
+which can outweigh any savings with a tight iteration budget. Compare
+end-to-end timings against the single-group path for your workload.
+The new path rejects nonpositive curvature instead of applying
+the single-group near-zero denominator heuristic. Check the true residual
+independently, as floating-point reduction order can affect stopping.
