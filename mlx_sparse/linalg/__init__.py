@@ -35,6 +35,7 @@ from mlx_sparse.linalg._interface import LinearOperator, aslinearoperator
 from mlx_sparse.linalg._iterative import bicgstab, cg, gmres, minres
 from mlx_sparse.linalg._sparse_ops import dot, vdot
 from mlx_sparse.linalg._triangular import spsolve_triangular
+from mlx_sparse.linalg._triangular_levels import analyze_triangular
 
 __all__ = [
     "LinearOperator",
@@ -57,6 +58,7 @@ __all__ = [
     "sparse_lu",
     "splu",
     "spsolve",
+    "analyze_triangular",
     "spsolve_triangular",
     "svds",
     "vdot",
