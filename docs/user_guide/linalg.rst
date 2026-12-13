@@ -73,9 +73,31 @@ the public contract.
 ``spsolve_triangular(A, b, lower=True, unit_diagonal=False)`` exposes the
 native CSR triangular-solve path directly for vector or matrix right-hand
 sides. It is useful for checking explicit factors and factor-like
-preconditioners. A public triangular-analysis object is intentionally not
-exposed in v0.0.5b0 because repeated-apply benchmarks do not yet show a
-consistent win over the default native solve path.
+preconditioners.
+
+For repeated vector solves with the same nonempty canonical CSR structure,
+build an optional dependency schedule once. Use the same triangle and unit
+diagonal options for analysis and all solves.
+
+.. code-block:: python
+
+   from mlx_sparse.linalg import analyze_triangular, spsolve_triangular
+
+   plan = analyze_triangular(L, lower=True)
+   x = spsolve_triangular(L, b, lower=True, analyzed=plan)
+
+Values and right-hand sides may change. Each analyzed call verifies structural
+equality and non-unit pivots on the host. Include these checks and the initial
+analysis cost in timings. Broad dependency levels can amortize GPU dispatch
+over many independent rows. Deep or narrow schedules may cost more than the
+default solve.
+
+For narrow levels, set the experimental environment variable
+``MLX_SPARSE_SPTRSV_GROUPED=1`` before creating solves to try a single Metal
+threadgroup with per-level device-memory barriers. This requires an analyzed
+int32 vector solve with 2 to 1024 levels, maximum width at most 256 and at
+least one nonsingleton level. Wider schedules retain per-level dispatches
+within the usual depth limit. Leave the option unset for the default path.
 
 Spectral routines
 -----------------

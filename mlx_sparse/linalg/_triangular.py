@@ -17,9 +17,11 @@
 from __future__ import annotations
 
 import mlx.core as mx
+import numpy as np
 
 import mlx_sparse._native as _native
 from mlx_sparse.experimental import experimental
+from mlx_sparse.linalg._triangular_levels import TriangularAnalysis
 from mlx_sparse.linalg.utils.arrays import ensure_rank1_or_rank2_rhs
 from mlx_sparse.linalg.utils.factorization import as_csr as _as_csr
 from mlx_sparse.linalg.utils.factorization import float32_csr as _float32_csr
@@ -42,10 +44,9 @@ def spsolve_triangular(
     solution has the same rank as ``b``: rank-1 vector RHS inputs produce a
     rank-1 solution, and rank-2 matrix RHS inputs produce a rank-2 solution.
 
-    The optional ``analyzed`` argument is reserved for a future public
-    triangular-analysis object.  v0.0.5b0 keeps analysis private because the
-    repeated-apply benchmark does not yet show a consistent advantage over the
-    default native row-order solve.
+    With a reusable analysis, check the current matrix structure and pivots
+    before dispatch. Vector solves can use the level schedule on Metal.
+    These checks read CSR buffers on the host.
 
     Args:
         A: Square sparse triangular matrix.  ``CSRArray``, ``COOArray``,
@@ -56,23 +57,21 @@ def spsolve_triangular(
             When ``False``, treat it as upper triangular.
         unit_diagonal: When ``True``, diagonal entries are assumed to be one and
             are not read from ``A``.
-        analyzed: Reserved for a future public analysis object.  Must be
-            ``None`` in this release.
+        analyzed: Optional result of ``analyze_triangular`` for the same
+            canonical CSR structure, direction and diagonal mode.
 
     Returns:
-        The native triangular-solve result as a finite float32 MLX array.
+        The native triangular-solve result as a float32 MLX array.
 
     Raises:
         TypeError: If the sparse data or RHS dtype is unsupported.
         ValueError: If ``A`` is not square or if ``b`` has an incompatible
-            shape.
-        NotImplementedError: If ``analyzed`` is not ``None``.
+            shape, the structure changed, or a pivot is invalid.
+        NotImplementedError: If the analysis type is not supported.
     """
 
-    if analyzed is not None:
-        raise NotImplementedError(
-            "public triangular analysis is not exposed yet; pass analyzed=None."
-        )
+    if analyzed is not None and not isinstance(analyzed, TriangularAnalysis):
+        raise NotImplementedError("unsupported triangular analysis object")
     csr = _float32_csr(_as_csr(A))
     if csr.shape[0] != csr.shape[1]:
         raise ValueError(
@@ -84,6 +83,18 @@ def spsolve_triangular(
         dtype=mx.float32,
         require_finite=True,
     )
+    options = {}
+    if analyzed is not None:
+        analyzed.validate(csr, lower=lower, unit_diagonal=unit_diagonal)
+        if not unit_diagonal:
+            pivots = np.asarray(csr.data)[analyzed.diag_pos]
+            if not np.all(np.isfinite(pivots)) or np.any(
+                np.abs(pivots) <= np.finfo(np.float32).eps
+            ):
+                raise ValueError("zero or non-finite triangular pivot")
+        if rhs.ndim == 1 and csr.indices.dtype == mx.int32:
+            diag, offsets, rows = analyzed.device_tables()
+            options = dict(diagonal_positions=diag, level_schedule=(offsets, rows))
     return _native.csr_triangular_solve(
         csr.data,
         csr.indices,
@@ -92,4 +103,5 @@ def spsolve_triangular(
         csr.shape,
         lower=bool(lower),
         unit_diagonal=bool(unit_diagonal),
+        **options,
     )

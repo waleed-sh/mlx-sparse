@@ -21,7 +21,10 @@
 #include <complex>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -29,6 +32,7 @@
 #include <stdexcept>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "mlx/allocator.h"
@@ -50,14 +54,32 @@ namespace {
 
 using namespace linalg_detail;
 
+// Capture this experimental option when building the lazy primitive.
+size_t grouped_solve_width(const std::vector<int32_t> &offsets) {
+  if (offsets.size() < 3) {
+    return 0;
+  }
+  const char *flag = std::getenv("MLX_SPARSE_SPTRSV_GROUPED");
+  if (!flag || std::strcmp(flag, "1") != 0) {
+    return 0;
+  }
+  int32_t width = 0;
+  for (size_t i = 1; i < offsets.size(); ++i) {
+    width = std::max(width, offsets[i] - offsets[i - 1]);
+  }
+  return width <= 256 ? static_cast<size_t>(width) : 0;
+}
+
 class CSRTriangularSolve : public mx::Primitive {
 public:
   CSRTriangularSolve(mx::Stream stream, int n_rows, int n_cols, bool lower,
                      bool unit_diagonal, int rhs_cols,
-                     bool has_analysis = false)
+                     bool has_analysis = false,
+                     std::vector<int32_t> offsets = {})
       : Primitive(stream), n_rows_(n_rows), n_cols_(n_cols), lower_(lower),
         unit_diagonal_(unit_diagonal), rhs_cols_(rhs_cols),
-        has_analysis_(has_analysis) {}
+        has_analysis_(has_analysis), offsets_(std::move(offsets)),
+        grouped_width_(grouped_solve_width(offsets_)) {}
 
   void eval_cpu(const std::vector<mx::array> &inputs,
                 std::vector<mx::array> &outputs) override;
@@ -70,7 +92,8 @@ public:
     const auto &rhs = static_cast<const CSRTriangularSolve &>(other);
     return n_rows_ == rhs.n_rows_ && n_cols_ == rhs.n_cols_ &&
            lower_ == rhs.lower_ && unit_diagonal_ == rhs.unit_diagonal_ &&
-           rhs_cols_ == rhs.rhs_cols_ && has_analysis_ == rhs.has_analysis_;
+           rhs_cols_ == rhs.rhs_cols_ && has_analysis_ == rhs.has_analysis_ &&
+           offsets_ == rhs.offsets_ && grouped_width_ == rhs.grouped_width_;
   }
 
 private:
@@ -80,6 +103,8 @@ private:
   bool unit_diagonal_;
   int rhs_cols_;
   bool has_analysis_;
+  std::vector<int32_t> offsets_;
+  size_t grouped_width_;
 };
 
 class LevelBarrier {
@@ -945,6 +970,54 @@ void CSRTriangularSolve::eval_gpu(const std::vector<mx::array> &inputs,
   auto &s = stream();
   auto &device = mx::metal::device(s.device);
   auto *lib = device.get_library("mlx_sparse", current_binary_dir());
+  if (grouped_width_) {
+    auto *kernel =
+        device.get_kernel("csr_triangular_grouped_float32_int32", lib);
+    if (grouped_width_ <= kernel->maxTotalThreadsPerThreadgroup()) {
+      auto &encoder = mx::metal::get_command_encoder(s);
+      encoder.set_compute_pipeline_state(kernel);
+      encoder.set_input_array(data, 0);
+      encoder.set_input_array(indices, 1);
+      encoder.set_input_array(indptr, 2);
+      encoder.set_input_array(b, 3);
+      encoder.set_output_array(x, 4);
+      encoder.set_input_array(inputs[6], 5);
+      encoder.set_input_array(inputs[5], 6);
+      encoder.set_bytes(static_cast<int>(lower_), 7);
+      encoder.set_bytes(static_cast<int>(unit_diagonal_), 8);
+      encoder.set_bytes(n_rows_, 9);
+      encoder.set_bytes(static_cast<int>(offsets_.size() - 1), 10);
+      const MTL::Size group(grouped_width_, 1, 1);
+      encoder.dispatch_threads(group, group);
+      return;
+    }
+  }
+  if (!offsets_.empty()) {
+    auto *level = device.get_kernel("csr_triangular_level_float32_int32", lib);
+    auto &encoder = mx::metal::get_command_encoder(s);
+    const size_t group =
+        std::min<size_t>(256, level->maxTotalThreadsPerThreadgroup());
+    for (size_t k = 1; k < offsets_.size(); ++k) {
+      if (k > 1) {
+        encoder.barrier();
+      }
+      const size_t width = offsets_[k] - offsets_[k - 1];
+      encoder.set_compute_pipeline_state(level);
+      encoder.set_input_array(data, 0);
+      encoder.set_input_array(indices, 1);
+      encoder.set_input_array(indptr, 2);
+      encoder.set_input_array(b, 3);
+      encoder.set_output_array(x, 4);
+      encoder.set_input_array(inputs[6], 5);
+      encoder.set_bytes(offsets_[k - 1], 6);
+      encoder.set_bytes(static_cast<int>(lower_), 7);
+      encoder.set_bytes(static_cast<int>(unit_diagonal_), 8);
+      encoder.set_bytes(n_rows_, 9);
+      encoder.dispatch_threads(MTL::Size(width, 1, 1),
+                               MTL::Size(std::min(group, width), 1, 1));
+    }
+    return;
+  }
   auto kernel_name =
       sparse_kernel_name("csr_triangular_solve", data.dtype(), indices.dtype());
   auto *kernel = device.get_kernel(kernel_name, lib);
@@ -1154,12 +1227,29 @@ mx::array csr_triangular_solve_analyzed(
   auto level_offsets_contig = mx::contiguous(level_offsets, false, stream);
   auto level_rows_contig = mx::contiguous(level_rows, false, stream);
 
+  // Read the small host schedule once, outside eval_gpu. No per-level sync.
+  // Bound command count for long dependency chains.
+  std::vector<int32_t> offsets;
+  if (stream.device == mx::Device::gpu && has_level_schedule && !matrix_rhs &&
+      indices.dtype() == mx::int32 && level_offsets.size() <= 1025 &&
+      level_offsets.size() <= n_rows) {
+    level_offsets_contig.eval();
+    const auto *ptr = level_offsets_contig.data<int32_t>();
+    offsets.assign(ptr, ptr + level_offsets.size());
+    if (offsets.front() != 0 || offsets.back() != n_rows ||
+        std::adjacent_find(offsets.begin(), offsets.end(),
+                           std::greater_equal<int32_t>()) != offsets.end()) {
+      throw std::invalid_argument("Invalid triangular level offsets.");
+    }
+  }
+
   const auto out_shape =
       matrix_rhs ? mx::Shape{n_rows, rhs_cols} : mx::Shape{n_rows};
   return mx::array(
       out_shape, mx::float32,
       std::make_shared<CSRTriangularSolve>(stream, n_rows, n_cols, lower,
-                                           unit_diagonal, rhs_cols, true),
+                                           unit_diagonal, rhs_cols, true,
+                                           std::move(offsets)),
       {data_contig, indices_contig, indptr_contig, b_contig,
        diagonal_positions_contig, level_offsets_contig, level_rows_contig});
 }

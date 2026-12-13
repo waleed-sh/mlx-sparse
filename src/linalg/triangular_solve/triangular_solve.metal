@@ -75,3 +75,58 @@ csr_triangular_solve_kernel<long>(device const float *, device const long *,
                                   device float *, constant int &,
                                   constant int &, constant int &,
                                   constant int &, constant int &, uint);
+
+inline void csr_triangular_level_row(device const float *data,
+                                     device const int *indices,
+                                     device const int *indptr,
+                                     device const float *b, device float *x,
+                                     int row, int lower, int unit, int n) {
+  if (row < 0 || row >= n) {
+    return;
+  }
+  float sum = b[row];
+  float diag = 1.0f;
+  for (int p = indptr[row]; p < indptr[row + 1]; ++p) {
+    const int col = indices[p];
+    if (lower ? col < row : col > row) {
+      sum -= data[p] * x[col];
+    } else if (!unit && col == row) {
+      diag = data[p];
+    }
+  }
+  x[row] = unit ? sum : sum / diag;
+}
+
+// A dispatch owns one dependency level. All earlier levels are visible in x.
+[[kernel]] void csr_triangular_level_float32_int32(
+    device const float *data [[buffer(0)]],
+    device const int *indices [[buffer(1)]],
+    device const int *indptr [[buffer(2)]], device const float *b [[buffer(3)]],
+    device float *x [[buffer(4)]], device const int *rows [[buffer(5)]],
+    constant int &begin [[buffer(6)]], constant int &lower [[buffer(7)]],
+    constant int &unit [[buffer(8)]], constant int &n [[buffer(9)]],
+    uint tid [[thread_position_in_grid]]) {
+  csr_triangular_level_row(data, indices, indptr, b, x, rows[begin + tid],
+                           lower, unit, n);
+}
+
+// The host dispatches exactly one group as wide as the widest level.
+[[kernel]] void csr_triangular_grouped_float32_int32(
+    device const float *data [[buffer(0)]],
+    device const int *indices [[buffer(1)]],
+    device const int *indptr [[buffer(2)]], device const float *b [[buffer(3)]],
+    device float *x [[buffer(4)]], device const int *rows [[buffer(5)]],
+    device const int *offsets [[buffer(6)]], constant int &lower [[buffer(7)]],
+    constant int &unit [[buffer(8)]], constant int &n [[buffer(9)]],
+    constant int &levels [[buffer(10)]],
+    uint tid [[thread_index_in_threadgroup]]) {
+  for (int level = 0; level < levels; ++level) {
+    const int begin = offsets[level];
+    if (tid < uint(offsets[level + 1] - begin)) {
+      csr_triangular_level_row(data, indices, indptr, b, x, rows[begin + tid],
+                               lower, unit, n);
+    }
+    // Inactive lanes must also participate. x lives in device memory.
+    threadgroup_barrier(mem_flags::mem_device);
+  }
+}

@@ -49,6 +49,8 @@ Sparse direct factorizations
 .. autofunction:: splu
 .. autofunction:: factorized
 .. autofunction:: spsolve
+.. autofunction:: analyze_triangular
+.. autofunction:: spsolve_triangular
 
 .. autoclass:: FactorizedSolve
    :members:

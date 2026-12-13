@@ -553,7 +553,7 @@ options describe the factor you intend to solve.
 
 .. warning::
 
-   A missing diagonal entry is currently treated as one even when
+   Without public analysis, a missing diagonal is treated as one even when
    ``unit_diagonal=False``. This can return a plausible finite solution to a
    different system. With a stored zero or sufficiently small diagonal,
    CPU execution raises an error, while the Metal kernel can divide by zero
@@ -561,12 +561,17 @@ options describe the factor you intend to solve.
    explicitly stored, finite, nonzero diagonal and verify the solution.
    CPU and GPU failure behavior is not interchangeable.
 
-This applies to the triangular kernels used by native factor solve objects
-as well as the public triangular solver. Matrix right-hand sides avoid a
-Python loop over columns, but the Metal implementation follows row
-dependencies serially within each right-hand side. A vector solve does not
-distribute those dependencies across the GPU. The public ``analyzed`` argument
-currently accepts only ``None`` and does not expose a level-scheduled solve.
+This warning also applies to native factor solve objects. Passing a schedule
+from ``analyze_triangular`` to the public ``analyzed`` argument rejects missing
+non-unit diagonals and checks for nonfinite pivots or magnitudes at most
+float32 epsilon on every solve. Check the true residual independently.
+
+The default Metal implementation follows row dependencies serially within
+each right-hand side. The optional level kernel supports float32 vectors with
+int32 indices and at most 1024 levels. One-row-per-level chains, matrix
+right-hand sides and int64 indices retain the row-order Metal path.
+The analysis object uses int32 offsets and requires a nonempty canonical CSR
+matrix whose dimensions and nonzero count fit those offsets.
 
 Accelerate methods and rectangular systems
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
