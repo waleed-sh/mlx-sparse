@@ -198,3 +198,185 @@ csr_cg_kernel<long>(device const float *, device const long *,
                     device float *, device int *, device float *,
                     constant int &, constant int &, constant int &,
                     constant float &, constant float &, uint);
+
+// Multi-group CG. Only the final reduction lane updates this state.
+// Phase zero initializes it without reading allocator contents.
+struct CGState {
+  int info, iterations;
+  float rho, tolerance, alpha, beta;
+};
+
+// Fallback when the previous batch cannot donate its private buffers.
+// q = A p is overwritten by the next iteration before any read.
+kernel void csr_cg_resume(device const float *old_x [[buffer(0)]],
+                          device const float *old_work [[buffer(1)]],
+                          device const CGState &old_state [[buffer(2)]],
+                          device float *x [[buffer(3)]],
+                          device float *work [[buffer(4)]],
+                          device CGState &state [[buffer(5)]],
+                          constant uint &n [[buffer(6)]],
+                          uint i [[thread_position_in_grid]]) {
+  if (i < n) {
+    x[i] = old_x[i];
+    work[i] = old_work[i];
+    work[n + i] = old_work[n + i];
+  }
+  if (i == 0) {
+    state = old_state;
+  }
+}
+
+inline bool cg_finite(float x) {
+  // Keep nonfinite checks meaningful under Metal fast math.
+  return (as_type<uint>(x) & 0x7f800000u) != 0x7f800000u;
+}
+
+inline float2 cg_block_sum(float2 v, threadgroup float2 *scratch, uint lane,
+                           uint simd_width) {
+  v = simd_sum(v);
+  if (lane % simd_width == 0) {
+    scratch[lane / simd_width] = v;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float2 total = 0;
+  for (uint i = lane; i < k_linalg_threads / simd_width; i += simd_width) {
+    total += scratch[i];
+  }
+  return simd_sum(total);
+}
+
+template <typename I>
+[[kernel]] void csr_cg_vectors_kernel(
+    device const float *data [[buffer(0)]],
+    device const I *indices [[buffer(1)]], device const I *indptr [[buffer(2)]],
+    device const float *b [[buffer(3)]], device const float *x0 [[buffer(4)]],
+    device float *x [[buffer(5)]], device float *work [[buffer(6)]],
+    device const CGState &s [[buffer(7)]], device float2 *partial [[buffer(8)]],
+    constant uint &n [[buffer(9)]], constant int &phase [[buffer(10)]],
+    uint lane [[thread_index_in_threadgroup]],
+    uint group [[threadgroup_position_in_grid]],
+    uint simd_width [[threads_per_simdgroup]]) {
+  if (phase != 0 && s.info <= 0) {
+    return;
+  }
+  device float *r = work, *p = r + n, *q = p + n;
+  const uint i = group * k_linalg_threads + lane;
+  if (phase == 3) {
+    if (i < n) {
+      p[i] = r[i] + s.beta * p[i];
+    }
+    return;
+  }
+  float2 acc = 0;
+  if (i < n) {
+    if (phase == 2) {
+      float xi = x[i] + s.alpha * p[i];
+      float ri = r[i] - s.alpha * q[i];
+      if (cg_finite(xi) && cg_finite(ri)) {
+        x[i] = xi;
+        r[i] = ri;
+        acc.x = ri * ri;
+      } else {
+        acc.y = 1;
+      }
+    } else {
+      device const float *v = phase == 0 ? x0 : p;
+      float sum = 0;
+      for (I j = indptr[i]; j < indptr[i + 1]; ++j) {
+        sum += data[j] * v[indices[j]];
+      }
+      if (phase == 0) {
+        x[i] = x0[i];
+        float ri = b[i] - sum;
+        p[i] = r[i] = ri;
+        acc = float2(cg_finite(x0[i]) ? ri * ri : INFINITY, b[i] * b[i]);
+      } else {
+        q[i] = sum;
+        acc.x = p[i] * sum;
+      }
+    }
+  }
+  threadgroup float2 scratch[256];
+  float2 total = cg_block_sum(acc, scratch, lane, simd_width);
+  if (lane == 0) {
+    partial[group] = total;
+  }
+}
+
+#define CG_VECTORS(I, NAME)                                                    \
+  template [[host_name(NAME)]] [[kernel]] void csr_cg_vectors_kernel<I>(       \
+      device const float *, device const I *, device const I *,                \
+      device const float *, device const float *, device float *,              \
+      device float *, device const CGState &, device float2 *,                 \
+      constant uint &, constant int &, uint, uint, uint);
+CG_VECTORS(int, "csr_cg_vectors_float32_int32")
+CG_VECTORS(long, "csr_cg_vectors_float32_int64")
+#undef CG_VECTORS
+
+kernel void csr_cg_reduce(device CGState &s [[buffer(0)]],
+                          device const float2 *partial [[buffer(1)]],
+                          constant uint &count [[buffer(2)]],
+                          constant int &phase [[buffer(3)]],
+                          constant int &budget [[buffer(4)]],
+                          constant float &rtol [[buffer(5)]],
+                          constant float &atol [[buffer(6)]],
+                          uint lane [[thread_index_in_threadgroup]],
+                          uint simd_width [[threads_per_simdgroup]]) {
+  if (phase != 0 && s.info <= 0) {
+    return;
+  }
+  // Stride over group sums when the grid contains more than 256 groups.
+  float2 acc = 0;
+  for (uint i = lane; i < count; i += k_linalg_threads) {
+    acc += partial[i];
+  }
+  threadgroup float2 scratch[256];
+  float2 total = cg_block_sum(acc, scratch, lane, simd_width);
+  if (lane != 0) {
+    return;
+  }
+  if (phase == 0) {
+    s.info = max(1, budget);
+    s.iterations = 0;
+    s.rho = total.x;
+    s.tolerance = max(atol, rtol * sqrt(total.y));
+    if (!cg_finite(total.x) || !cg_finite(total.y) || !cg_finite(s.tolerance)) {
+      s.info = -3;
+    } else if (sqrt(total.x) <= s.tolerance) {
+      s.info = 0;
+    }
+  } else if (phase == 1) {
+    if (!cg_finite(total.x)) {
+      s.info = -3;
+    } else if (total.x <= 0) {
+      s.info = -1;
+    } else {
+      s.alpha = s.rho / total.x;
+      if (!cg_finite(s.alpha)) {
+        s.info = -3;
+      }
+    }
+  } else {
+    ++s.iterations;
+    if (total.y != 0 || !cg_finite(total.x)) {
+      s.info = -3;
+      return;
+    }
+    s.beta = total.x / s.rho;
+    s.rho = total.x;
+    if (sqrt(total.x) <= s.tolerance) {
+      s.info = 0;
+    } else if (!cg_finite(s.beta)) {
+      s.info = -3;
+    }
+  }
+}
+
+kernel void csr_cg_finish(device const CGState &s [[buffer(0)]],
+                          device int *info [[buffer(1)]],
+                          device float *residual [[buffer(2)]],
+                          device int *iterations [[buffer(3)]]) {
+  info[0] = s.info;
+  residual[0] = sqrt(s.rho);
+  iterations[0] = s.iterations;
+}
